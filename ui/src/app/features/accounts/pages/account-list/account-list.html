@@ -1,0 +1,74 @@
+<header class="flex flex-wrap items-end justify-between gap-4">
+  <div>
+    <h1 class="text-2xl font-medium">Contas</h1>
+    <p class="text-secondary-ink mt-1 max-w-prose text-sm">
+      A pasta Acervo na raiz de cada conta entra no acervo unificado
+    </p>
+  </div>
+  <button
+    type="button"
+    class="btn btn-primary"
+    [disabled]="store.isLoggingIn()"
+    (click)="addAccount()"
+  >
+    <svg lucidePlus></svg>
+    Adicionar conta
+  </button>
+</header>
+
+@if (store.isLoggingIn()) {
+  <div class="alert alert-info alert-soft mt-6" role="status">
+    <span class="loading loading-spinner loading-sm"></span>
+    <div>
+      <p class="font-medium">Conclua o login no navegador</p>
+      <p class="text-sm">
+        Escolha a conta que quer conectar. Se ela já estiver conectada, o Acervo só renova o acesso.
+      </p>
+    </div>
+    <button type="button" class="btn btn-sm" (click)="cancelLogin()">Cancelar</button>
+  </div>
+}
+
+@if (notice(); as message) {
+  <p class="alert alert-success alert-soft mt-6" role="status">{{ message }}</p>
+}
+@if (actionError(); as message) {
+  <p class="alert alert-error alert-soft mt-6" role="alert">{{ message }}</p>
+}
+@if (store.error(); as message) {
+  <p class="alert alert-error alert-soft mt-6" role="alert">{{ message }}</p>
+}
+
+@if (!store.hasLoaded() && store.isLoading()) {
+  <div class="mt-8 grid gap-4 md:grid-cols-2" aria-busy="true" aria-label="Carregando contas">
+    <div class="skeleton h-44"></div>
+    <div class="skeleton h-44"></div>
+  </div>
+} @else if (store.hasLoaded() && store.accounts().length === 0) {
+  <section class="mt-10 max-w-prose">
+    <h2 class="text-base font-medium">Nenhuma conta conectada</h2>
+    <p class="text-secondary-ink mt-2 text-sm">
+      Use "Adicionar conta" para entrar com cada conta do OneDrive. O login acontece no navegador e
+      a senha nunca passa pelo Acervo.
+    </p>
+  </section>
+} @else if (store.accounts().length > 0) {
+  @let totals = store.totals();
+  <p class="text-secondary-ink mt-8 text-sm">
+    {{ totals.count }} {{ totals.count === 1 ? 'conta' : 'contas' }}
+    @if (totals.total > 0) {
+      · <span class="figure">{{ totals.used | bytes }}</span> de
+      <span class="figure">{{ totals.total | bytes }}</span> usados
+    }
+  </p>
+  <div class="mt-3 grid gap-4 md:grid-cols-2">
+    @for (account of store.accounts(); track account.id) {
+      <app-account-card
+        [account]="account"
+        (browse)="browse(account)"
+        (reconnect)="addAccount()"
+        (disconnect)="disconnect(account)"
+      />
+    }
+  </div>
+}

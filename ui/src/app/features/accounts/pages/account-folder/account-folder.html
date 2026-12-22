@@ -1,0 +1,102 @@
+<a routerLink="/accounts" class="btn btn-ghost btn-sm -ml-3">
+  <svg lucideArrowLeft></svg>
+  Contas
+</a>
+
+<h1 class="mt-2 truncate text-2xl font-medium">{{ account()?.email ?? 'Conta' }}</h1>
+
+<nav class="breadcrumbs mt-2 text-sm" aria-label="Caminho">
+  <ul>
+    <li>
+      @if (crumbs().length === 0) {
+        <span class="figure">{{ baseFolder() }}</span>
+      } @else {
+        <a class="figure" [routerLink]="[]" [queryParams]="{}">{{ baseFolder() }}</a>
+      }
+    </li>
+    @for (crumb of crumbs(); track crumb.path; let last = $last) {
+      <li>
+        @if (last) {
+          <span class="figure" aria-current="page">{{ crumb.label }}</span>
+        } @else {
+          <a class="figure" [routerLink]="[]" [queryParams]="{ path: crumb.path }">{{
+            crumb.label
+          }}</a>
+        }
+      </li>
+    }
+  </ul>
+</nav>
+
+@if (folder.error(); as error) {
+  <div
+    class="alert alert-soft mt-6"
+    [class.alert-warning]="error.code === 'folder_not_found' || error.code === 'needs_login'"
+    [class.alert-error]="error.code !== 'folder_not_found' && error.code !== 'needs_login'"
+    role="alert"
+  >
+    <div>
+      <p>{{ error.message }}</p>
+      @if (error.code === 'folder_not_found' && crumbs().length === 0) {
+        <p class="mt-1 text-sm">
+          Crie uma pasta chamada {{ baseFolder() }} na raiz deste OneDrive para a conta entrar no
+          acervo.
+        </p>
+      }
+      @if (error.code === 'needs_login') {
+        <p class="mt-1 text-sm">Volte para Contas e use "Entrar de novo".</p>
+      }
+    </div>
+  </div>
+} @else if (folder.isLoading() && folder.entries().length === 0) {
+  <div class="mt-6 flex flex-col gap-2" aria-busy="true" aria-label="Carregando a pasta">
+    <div class="skeleton h-10"></div>
+    <div class="skeleton h-10"></div>
+    <div class="skeleton h-10"></div>
+  </div>
+} @else if (folder.entries().length === 0) {
+  <p class="text-secondary-ink mt-6 text-sm">Pasta vazia</p>
+} @else {
+  <div class="mt-6 overflow-x-auto rounded-box border border-base-300 bg-base-100">
+    <table class="table" [class.opacity-60]="folder.isLoading()">
+      <thead>
+        <tr>
+          <th>Nome</th>
+          <th class="text-right">Tamanho</th>
+          <th class="hidden text-right sm:table-cell">Itens</th>
+          <th class="hidden md:table-cell">Alterado em</th>
+        </tr>
+      </thead>
+      <tbody>
+        @for (entry of folder.entries(); track entry.id) {
+          <tr>
+            <td class="max-w-0 w-full">
+              @if (entry.isFolder) {
+                <a
+                  class="flex items-center gap-2 font-medium hover:underline"
+                  [routerLink]="[]"
+                  [queryParams]="{ path: childPath(entry.name) }"
+                >
+                  <svg lucideFolder class="text-primary shrink-0"></svg>
+                  <span class="truncate">{{ entry.name }}</span>
+                </a>
+              } @else {
+                <span class="flex items-center gap-2">
+                  <svg lucideFile class="text-muted shrink-0"></svg>
+                  <span class="truncate" [title]="entry.name">{{ entry.name }}</span>
+                </span>
+              }
+            </td>
+            <td class="figure whitespace-nowrap text-right">{{ entry.size | bytes }}</td>
+            <td class="figure text-muted hidden whitespace-nowrap text-right sm:table-cell">
+              {{ entry.childCount ?? '' }}
+            </td>
+            <td class="text-muted hidden whitespace-nowrap md:table-cell">
+              {{ entry.modifiedAt | date: 'dd/MM/yyyy' }}
+            </td>
+          </tr>
+        }
+      </tbody>
+    </table>
+  </div>
+}

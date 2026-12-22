@@ -1,0 +1,14 @@
+target/
+dist/
+coverage/
+.angular/
+node_modules/
+package-lock.json
+app/gen/
+app/icons/
+
+# Gerados pelo ts-rs a partir do Rust.
+ui/src/app/core/ipc/bindings/
+
+# Documentação é editada à mão; o Prettier alinharia todas as tabelas.
+*.md

@@ -1,0 +1,28 @@
+{
+  "name": "acervo",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "ui"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "tauri dev",
+    "dev:ui": "npm run start -w ui",
+    "build:ui": "npm run build -w ui",
+    "build": "tauri build",
+    "test": "npm run test:rust && npm run test:ui",
+    "test:rust": "cargo test --workspace",
+    "test:ui": "npm test -w ui",
+    "format": "prettier --write . && cargo fmt --all",
+    "format:check": "prettier --check . && cargo fmt --all --check",
+    "themes:generate": "node scripts/generate-daisy-themes.mjs && prettier --write ui/src/app/core/appearance/daisy-themes.ts",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
+    "prettier": "^3.10.1"
+  }
+}

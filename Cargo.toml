@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["crates/graph", "crates/engine", "crates/cli", "app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+graph = { path = "crates/graph" }
+engine = { path = "crates/engine" }
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+reqwest = { version = "0.13", features = ["json", "form", "query"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+percent-encoding = "2"
+sha2 = "0.11"
+base64 = "0.23"
+rand = "0.10"
+keyring = "4.2"
+toml = "1.2"
+directories = "6"
+ts-rs = "12"
+open = "5"
+clap = { version = "4.6", features = ["derive"] }
+wiremock = "0.6"
+tempfile = "3"
+futures = "0.3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

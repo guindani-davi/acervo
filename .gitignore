@@ -1,0 +1,30 @@
+# Rust
+target/
+
+# Dependências
+node_modules/
+
+# Builds
+dist/
+.angular/
+coverage/
+*.tsbuildinfo
+
+# Tauri (gerado no build)
+app/gen/
+
+# Ambiente e segredos
+*.key
+.env
+.env.*
+
+# Logs
+*.log
+npm-debug.log*
+
+# Sistema e editores
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json

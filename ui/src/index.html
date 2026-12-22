@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <title>Acervo</title>
+    <base href="/" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" type="image/x-icon" href="favicon.ico" />
+    <!-- Aplica o tema guardado antes do app subir (sem piscar). Mesma chave e regra do
+         ThemeService. -->
+    <script>
+      (function () {
+        var theme = 'light';
+        var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        try {
+          var saved = JSON.parse(localStorage.getItem('acervo.appearance') || 'null');
+          if (saved && saved.mode === 'fixed') theme = saved.fixedTheme;
+          else if (saved) theme = dark ? saved.darkTheme : saved.lightTheme;
+          else theme = dark ? 'dark' : 'light';
+        } catch (e) {
+          theme = dark ? 'dark' : 'light';
+        }
+        document.documentElement.setAttribute('data-theme', theme);
+      })();
+    </script>
+  </head>
+  <body>
+    <app-root></app-root>
+  </body>
+</html>
