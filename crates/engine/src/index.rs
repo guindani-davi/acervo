@@ -1,0 +1,746 @@
+//! O índice: os itens da pasta-base de cada conta, num SQLite local. É dele que saem a árvore
+//! unificada, a busca e o relatório de colisões, sem consultar o OneDrive.
+//!
+//! Cada item guarda o caminho relativo à pasta-base (`path`) e uma chave sem diferença de
+//! maiúsculas (`path_key`, `parent_key`), porque o OneDrive e o Windows não distinguem `Jogos` de
+//! `jogos`: pastas com o mesmo caminho em contas diferentes se juntam por essa chave.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Mutex;
+
+use graph::DriveItem;
+use rusqlite::{Connection, OptionalExtension, params};
+use unicode_normalization::UnicodeNormalization;
+
+use crate::error::{EngineError, Result};
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS sync_state (
+    account_id   TEXT PRIMARY KEY,
+    base_item_id TEXT,
+    scope        TEXT NOT NULL DEFAULT 'folder',
+    delta_link   TEXT,
+    pending_link TEXT,
+    last_sync_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS items (
+    account_id  TEXT NOT NULL,
+    id          TEXT NOT NULL,
+    parent_id   TEXT,
+    name        TEXT NOT NULL,
+    name_folded TEXT NOT NULL,
+    is_folder   INTEGER NOT NULL,
+    size        INTEGER NOT NULL DEFAULT 0,
+    modified_at TEXT,
+    crc32       TEXT,
+    sha1        TEXT,
+    quick_xor   TEXT,
+    -- Caminho relativo à pasta-base ('' para a própria); NULL fora dela.
+    path        TEXT,
+    path_key    TEXT,
+    parent_key  TEXT,
+    PRIMARY KEY (account_id, id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS items_parent ON items (account_id, parent_id);
+CREATE INDEX IF NOT EXISTS items_parent_key ON items (parent_key);
+CREATE INDEX IF NOT EXISTS items_path_key ON items (path_key);
+"#;
+
+/// De onde vem o delta: da pasta-base (o normal) ou do OneDrive inteiro (se a conta não aceitar
+/// delta de pasta).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeltaScope {
+    Folder,
+    Drive,
+}
+
+impl DeltaScope {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Folder => "folder",
+            Self::Drive => "drive",
+        }
+    }
+
+    fn parse(text: &str) -> Self {
+        if text == "drive" {
+            Self::Drive
+        } else {
+            Self::Folder
+        }
+    }
+}
+
+/// Onde a sincronização de uma conta parou.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncState {
+    pub base_item_id: Option<String>,
+    pub scope: DeltaScope,
+    /// Link para a próxima sincronização incremental.
+    pub delta_link: Option<String>,
+    /// Página seguinte de uma sincronização interrompida no meio.
+    pub pending_link: Option<String>,
+    /// Segundos desde 1970 (UTC).
+    pub last_sync_at: Option<i64>,
+}
+
+/// Um item do índice, já com o caminho.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexedItem {
+    pub account_id: String,
+    pub id: String,
+    pub name: String,
+    pub is_folder: bool,
+    pub size: u64,
+    pub modified_at: Option<String>,
+    pub path: String,
+}
+
+/// Números de uma conta no índice.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountCounts {
+    pub files: u64,
+    pub folders: u64,
+    pub size: u64,
+    pub with_crc32: u64,
+    pub with_sha1: u64,
+    pub with_quick_xor: u64,
+}
+
+pub struct Index {
+    conn: Mutex<Connection>,
+}
+
+impl Index {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| EngineError::Index(error.to_string()))?;
+        }
+        Self::init(Connection::open(path).map_err(index_error)?)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory().map_err(index_error)?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(index_error)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(index_error)?;
+        conn.execute_batch(SCHEMA).map_err(index_error)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>) -> Result<T> {
+        let mut conn = self.conn.lock().expect("lock do índice");
+        f(&mut conn).map_err(index_error)
+    }
+
+    // ---- Estado da sincronização ----
+
+    pub fn sync_state(&self, account_id: &str) -> Result<Option<SyncState>> {
+        self.with(|conn| {
+            conn.query_row(
+                "SELECT base_item_id, scope, delta_link, pending_link, last_sync_at
+                 FROM sync_state WHERE account_id = ?1",
+                [account_id],
+                |row| {
+                    Ok(SyncState {
+                        base_item_id: row.get(0)?,
+                        scope: DeltaScope::parse(&row.get::<_, String>(1)?),
+                        delta_link: row.get(2)?,
+                        pending_link: row.get(3)?,
+                        last_sync_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+        })
+    }
+
+    /// Começa do zero: apaga os itens da conta e guarda a pasta-base e o escopo novos.
+    pub fn reset_account(
+        &self,
+        account_id: &str,
+        base_item_id: &str,
+        scope: DeltaScope,
+    ) -> Result<()> {
+        self.with(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM items WHERE account_id = ?1", [account_id])?;
+            tx.execute(
+                "INSERT INTO sync_state (account_id, base_item_id, scope, delta_link, pending_link, last_sync_at)
+                 VALUES (?1, ?2, ?3, NULL, NULL, NULL)
+                 ON CONFLICT (account_id) DO UPDATE SET base_item_id = ?2, scope = ?3,
+                   delta_link = NULL, pending_link = NULL, last_sync_at = NULL",
+                params![account_id, base_item_id, scope.as_str()],
+            )?;
+            tx.commit()
+        })
+    }
+
+    /// Guarda a página seguinte, para continuar daí se o app fechar no meio.
+    pub fn save_pending(&self, account_id: &str, next_link: &str) -> Result<()> {
+        self.with(|conn| {
+            conn.execute(
+                "UPDATE sync_state SET pending_link = ?2 WHERE account_id = ?1",
+                params![account_id, next_link],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn save_completed(&self, account_id: &str, delta_link: &str, at: i64) -> Result<()> {
+        self.with(|conn| {
+            conn.execute(
+                "UPDATE sync_state SET delta_link = ?2, pending_link = NULL, last_sync_at = ?3
+                 WHERE account_id = ?1",
+                params![account_id, delta_link, at],
+            )
+            .map(drop)
+        })
+    }
+
+    /// Tira a conta do índice (ao desconectar).
+    pub fn remove_account(&self, account_id: &str) -> Result<()> {
+        self.with(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM items WHERE account_id = ?1", [account_id])?;
+            tx.execute("DELETE FROM sync_state WHERE account_id = ?1", [account_id])?;
+            tx.commit()
+        })
+    }
+
+    // ---- Aplicar mudanças ----
+
+    /// Aplica uma página do delta: grava os itens novos ou alterados e apaga os removidos (com
+    /// tudo o que havia dentro, se for pasta). Devolve quantos itens mudaram.
+    pub fn apply(&self, account_id: &str, items: &[DriveItem]) -> Result<usize> {
+        self.with(|conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut upsert = tx.prepare_cached(
+                    "INSERT INTO items (account_id, id, parent_id, name, name_folded, is_folder, size,
+                                        modified_at, crc32, sha1, quick_xor)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                     ON CONFLICT (account_id, id) DO UPDATE SET
+                       parent_id = ?3, name = ?4, name_folded = ?5, is_folder = ?6, size = ?7,
+                       modified_at = ?8, crc32 = ?9, sha1 = ?10, quick_xor = ?11",
+                )?;
+                let mut delete = tx.prepare_cached(
+                    "WITH RECURSIVE subtree(id) AS (
+                       SELECT ?2
+                       UNION ALL
+                       SELECT items.id FROM items JOIN subtree ON items.parent_id = subtree.id
+                       WHERE items.account_id = ?1
+                     )
+                     DELETE FROM items WHERE account_id = ?1 AND id IN (SELECT id FROM subtree)",
+                )?;
+                for item in items {
+                    if item.is_deleted() {
+                        delete.execute(params![account_id, item.id])?;
+                        continue;
+                    }
+                    let hashes = item.hashes();
+                    upsert.execute(params![
+                        account_id,
+                        item.id,
+                        item.parent_id(),
+                        item.name,
+                        fold(&item.name),
+                        item.is_folder(),
+                        item.size as i64,
+                        item.last_modified_date_time,
+                        hashes.and_then(|hashes| hashes.crc32_hash.as_deref()),
+                        hashes.and_then(|hashes| hashes.sha1_hash.as_deref()),
+                        hashes.and_then(|hashes| hashes.quick_xor_hash.as_deref()),
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(items.len())
+        })
+    }
+
+    /// Recalcula o caminho de todos os itens da conta a partir da pasta-base. Necessário depois
+    /// de aplicar mudanças: um pai pode chegar depois dos filhos, e renomear uma pasta muda o
+    /// caminho de tudo dentro dela. Só grava as linhas que mudaram.
+    pub fn rebuild_paths(&self, account_id: &str, base_item_id: &str) -> Result<()> {
+        self.with(|conn| {
+            struct Row {
+                id: String,
+                parent_id: Option<String>,
+                name: String,
+                path: Option<String>,
+            }
+            let rows: Vec<Row> = {
+                let mut statement = conn
+                    .prepare("SELECT id, parent_id, name, path FROM items WHERE account_id = ?1")?;
+                statement
+                    .query_map([account_id], |row| {
+                        Ok(Row {
+                            id: row.get(0)?,
+                            parent_id: row.get(1)?,
+                            name: row.get(2)?,
+                            path: row.get(3)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+
+            let mut children: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (index, row) in rows.iter().enumerate() {
+                if let Some(parent) = row.parent_id.as_deref() {
+                    children.entry(parent).or_default().push(index);
+                }
+            }
+
+            // Busca em largura a partir da pasta-base.
+            let mut computed: HashMap<usize, String> = HashMap::with_capacity(rows.len());
+            let mut queue: Vec<(&str, String)> = vec![(base_item_id, String::new())];
+            if let Some(base) = rows.iter().position(|row| row.id == base_item_id) {
+                computed.insert(base, String::new());
+            }
+            while let Some((id, path)) = queue.pop() {
+                for &child in children.get(id).map(Vec::as_slice).unwrap_or_default() {
+                    let row = &rows[child];
+                    let child_path = join(&path, &row.name);
+                    computed.insert(child, child_path.clone());
+                    queue.push((row.id.as_str(), child_path));
+                }
+            }
+
+            let tx = conn.transaction()?;
+            {
+                let mut update = tx.prepare_cached(
+                    "UPDATE items SET path = ?3, path_key = ?4, parent_key = ?5
+                     WHERE account_id = ?1 AND id = ?2",
+                )?;
+                for (index, row) in rows.iter().enumerate() {
+                    let path = computed.get(&index);
+                    if path == row.path.as_ref() {
+                        continue;
+                    }
+                    let (path_key, parent_key) = match path {
+                        Some(path) if !path.is_empty() => {
+                            (Some(key(path)), Some(key(parent_of(path))))
+                        }
+                        Some(_) => (Some(String::new()), None),
+                        None => (None, None),
+                    };
+                    update.execute(params![account_id, row.id, path, path_key, parent_key])?;
+                }
+            }
+            tx.commit()
+        })
+    }
+
+    // ---- Consultas ----
+
+    /// Itens de todas as contas cuja pasta-pai é `parent` (relativo à pasta-base).
+    pub fn children(&self, parent: &str) -> Result<Vec<IndexedItem>> {
+        self.with(|conn| {
+            let mut statement = conn.prepare_cached(&format!(
+                "SELECT {ITEM_COLUMNS} FROM items WHERE parent_key = ?1 ORDER BY is_folder DESC, name_folded"
+            ))?;
+            statement
+                .query_map([key(parent)], indexed_item)?
+                .collect()
+        })
+    }
+
+    /// Existe pasta com esse caminho em alguma conta (`""` = a raiz do acervo, sempre existe).
+    pub fn folder_exists(&self, path: &str) -> Result<bool> {
+        if path.is_empty() {
+            return Ok(true);
+        }
+        self.with(|conn| {
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM items WHERE path_key = ?1 AND is_folder = 1)",
+                [key(path)],
+                |row| row.get(0),
+            )
+        })
+    }
+
+    /// Busca por nome no acervo inteiro. Cada palavra precisa aparecer no nome, sem diferença de
+    /// maiúsculas nem de acentos (`pokemon` acha `Pokémon`).
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<IndexedItem>> {
+        let words: Vec<String> = fold(query)
+            .split_whitespace()
+            .map(|word| format!("%{}%", escape_like(word)))
+            .collect();
+        if words.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conditions = (0..words.len())
+            .map(|index| format!("name_folded LIKE ?{} ESCAPE '\\'", index + 1))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let sql = format!(
+            "SELECT {ITEM_COLUMNS} FROM items
+             WHERE path IS NOT NULL AND path <> '' AND {conditions}
+             ORDER BY is_folder DESC, length(name), name_folded
+             LIMIT {limit}"
+        );
+        self.with(|conn| {
+            let mut statement = conn.prepare(&sql)?;
+            statement
+                .query_map(rusqlite::params_from_iter(words.iter()), indexed_item)?
+                .collect()
+        })
+    }
+
+    /// Caminhos que existem em mais de uma conta e não são só pastas (pastas iguais se juntam;
+    /// arquivos iguais, ou arquivo contra pasta, não). Agrupados por caminho.
+    pub fn collisions(&self) -> Result<Vec<Vec<IndexedItem>>> {
+        self.with(|conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {ITEM_COLUMNS}, path_key FROM items WHERE path_key IN (
+                   SELECT path_key FROM items
+                   WHERE path IS NOT NULL AND path <> ''
+                   GROUP BY path_key
+                   HAVING COUNT(DISTINCT account_id) > 1 AND SUM(is_folder = 0) > 0
+                 )
+                 ORDER BY path_key, account_id"
+            ))?;
+            let rows = statement
+                .query_map([], |row| Ok((indexed_item(row)?, row.get::<_, String>(7)?)))?;
+            let mut groups: Vec<Vec<IndexedItem>> = Vec::new();
+            let mut last_key: Option<String> = None;
+            for row in rows {
+                let (item, path_key) = row?;
+                if last_key.as_deref() != Some(path_key.as_str()) {
+                    groups.push(Vec::new());
+                    last_key = Some(path_key);
+                }
+                groups.last_mut().expect("grupo aberto").push(item);
+            }
+            Ok(groups)
+        })
+    }
+
+    /// Contagens por conta (só itens dentro da pasta-base).
+    pub fn counts(&self) -> Result<HashMap<String, AccountCounts>> {
+        self.with(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT account_id,
+                        SUM(is_folder = 0), SUM(is_folder = 1 AND path <> ''),
+                        COALESCE(SUM(CASE WHEN is_folder = 0 THEN size END), 0),
+                        SUM(crc32 IS NOT NULL), SUM(sha1 IS NOT NULL), SUM(quick_xor IS NOT NULL)
+                 FROM items WHERE path IS NOT NULL GROUP BY account_id",
+            )?;
+            let rows = statement.query_map([], |row| {
+                let number = |index: usize| -> rusqlite::Result<u64> {
+                    Ok(row.get::<_, Option<i64>>(index)?.unwrap_or(0).max(0) as u64)
+                };
+                Ok((
+                    row.get::<_, String>(0)?,
+                    AccountCounts {
+                        files: number(1)?,
+                        folders: number(2)?,
+                        size: number(3)?,
+                        with_crc32: number(4)?,
+                        with_sha1: number(5)?,
+                        with_quick_xor: number(6)?,
+                    },
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+}
+
+const ITEM_COLUMNS: &str = "account_id, id, name, is_folder, size, modified_at, path";
+
+fn indexed_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedItem> {
+    Ok(IndexedItem {
+        account_id: row.get(0)?,
+        id: row.get(1)?,
+        name: row.get(2)?,
+        is_folder: row.get(3)?,
+        size: row.get::<_, i64>(4)?.max(0) as u64,
+        modified_at: row.get(5)?,
+        path: row.get(6)?,
+    })
+}
+
+fn index_error(error: rusqlite::Error) -> EngineError {
+    EngineError::Index(error.to_string())
+}
+
+fn join(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+fn parent_of(path: &str) -> &str {
+    path.rfind('/').map_or("", |index| &path[..index])
+}
+
+/// Chave sem diferença de maiúsculas, como o OneDrive e o Windows comparam nomes.
+pub fn key(path: &str) -> String {
+    path.to_lowercase()
+}
+
+/// Para a busca: minúsculas e sem acentos.
+pub fn fold(text: &str) -> String {
+    text.nfd()
+        .filter(|character| !unicode_normalization::char::is_combining_mark(*character))
+        .collect::<String>()
+        .to_lowercase()
+}
+
+fn escape_like(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, parent: &str, name: &str, folder: bool) -> DriveItem {
+        let mut value = serde_json::json!({
+            "id": id, "name": name, "size": 10, "parentReference": { "id": parent }
+        });
+        if folder {
+            value["folder"] = serde_json::json!({ "childCount": 0 });
+        } else {
+            value["file"] = serde_json::json!({ "hashes": { "quickXorHash": "q" } });
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn deleted(id: &str) -> DriveItem {
+        serde_json::from_value(serde_json::json!({ "id": id, "name": "", "deleted": {} })).unwrap()
+    }
+
+    fn base(id: &str) -> DriveItem {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": "Acervo", "folder": {}, "parentReference": { "id": "root" }
+        }))
+        .unwrap()
+    }
+
+    fn names(items: &[IndexedItem]) -> Vec<(&str, &str)> {
+        items
+            .iter()
+            .map(|item| (item.account_id.as_str(), item.path.as_str()))
+            .collect()
+    }
+
+    fn sample() -> Index {
+        let index = Index::open_in_memory().unwrap();
+        index.reset_account("A", "a0", DeltaScope::Folder).unwrap();
+        index.reset_account("B", "b0", DeltaScope::Folder).unwrap();
+        // Filho antes do pai, como o delta pode entregar.
+        index
+            .apply(
+                "A",
+                &[
+                    item("a3", "a2", "Zelda (USA).7z", false),
+                    base("a0"),
+                    item("a1", "a0", "jogos", true),
+                    item("a2", "a1", "snes", true),
+                    item("a4", "a0", "filmes", true),
+                ],
+            )
+            .unwrap();
+        index
+            .apply(
+                "B",
+                &[
+                    base("b0"),
+                    item("b1", "b0", "Jogos", true),
+                    item("b2", "b1", "SNES", true),
+                    item("b3", "b2", "Pokémon Red (USA).7z", false),
+                    item("b4", "b2", "zelda (usa).7z", false),
+                ],
+            )
+            .unwrap();
+        index.rebuild_paths("A", "a0").unwrap();
+        index.rebuild_paths("B", "b0").unwrap();
+        index
+    }
+
+    #[test]
+    fn computes_paths_even_when_children_arrive_first() {
+        let index = sample();
+        let children = index.children("jogos/snes").unwrap();
+        assert_eq!(
+            names(&children),
+            [
+                ("B", "Jogos/SNES/Pokémon Red (USA).7z"),
+                ("A", "jogos/snes/Zelda (USA).7z"),
+                ("B", "Jogos/SNES/zelda (usa).7z"),
+            ]
+        );
+    }
+
+    #[test]
+    fn folders_with_different_case_merge_in_the_same_parent() {
+        let index = sample();
+        let root = index.children("").unwrap();
+        assert_eq!(
+            names(&root),
+            [("A", "filmes"), ("A", "jogos"), ("B", "Jogos")]
+        );
+        assert!(index.folder_exists("JOGOS/snes").unwrap());
+        assert!(!index.folder_exists("jogos/nes").unwrap());
+    }
+
+    #[test]
+    fn renaming_a_folder_moves_everything_inside() {
+        let index = sample();
+        index
+            .apply("A", &[item("a1", "a0", "games", true)])
+            .unwrap();
+        index.rebuild_paths("A", "a0").unwrap();
+
+        assert_eq!(
+            names(&index.children("games/snes").unwrap()),
+            [("A", "games/snes/Zelda (USA).7z")]
+        );
+    }
+
+    #[test]
+    fn deleting_a_folder_removes_its_contents() {
+        let index = sample();
+        index.apply("A", &[deleted("a1")]).unwrap();
+        index.rebuild_paths("A", "a0").unwrap();
+
+        assert_eq!(index.counts().unwrap()["A"].files, 0);
+        assert_eq!(
+            names(&index.children("").unwrap()),
+            [("A", "filmes"), ("B", "Jogos")]
+        );
+    }
+
+    #[test]
+    fn search_ignores_case_and_accents() {
+        let index = sample();
+        assert_eq!(
+            names(&index.search("pokemon RED", 10).unwrap()),
+            [("B", "Jogos/SNES/Pokémon Red (USA).7z")]
+        );
+        assert_eq!(index.search("snes", 10).unwrap().len(), 2);
+        assert!(index.search("100%", 10).unwrap().is_empty());
+        assert!(index.search("   ", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reports_files_with_the_same_path_in_two_accounts() {
+        let index = sample();
+        let collisions = index.collisions().unwrap();
+        assert_eq!(collisions.len(), 1);
+        assert_eq!(
+            names(&collisions[0]),
+            [
+                ("A", "jogos/snes/Zelda (USA).7z"),
+                ("B", "Jogos/SNES/zelda (usa).7z")
+            ]
+        );
+    }
+
+    #[test]
+    fn counts_files_folders_and_hashes() {
+        let index = sample();
+        let counts = index.counts().unwrap();
+        assert_eq!(
+            counts["B"],
+            AccountCounts {
+                files: 2,
+                folders: 2,
+                size: 20,
+                with_crc32: 0,
+                with_sha1: 0,
+                with_quick_xor: 2
+            }
+        );
+    }
+
+    #[test]
+    fn items_outside_the_base_folder_are_ignored() {
+        let index = Index::open_in_memory().unwrap();
+        index.reset_account("A", "a0", DeltaScope::Drive).unwrap();
+        index
+            .apply(
+                "A",
+                &[
+                    base("a0"),
+                    item("x1", "root", "Josiane", true),
+                    item("a1", "a0", "jogos", true),
+                ],
+            )
+            .unwrap();
+        index.rebuild_paths("A", "a0").unwrap();
+
+        assert_eq!(names(&index.children("").unwrap()), [("A", "jogos")]);
+        assert!(index.search("josiane", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sync_state_round_trip_and_reset() {
+        let index = sample();
+        index.save_pending("A", "next").unwrap();
+        index.save_completed("A", "delta", 1_700_000_000).unwrap();
+
+        let state = index.sync_state("A").unwrap().unwrap();
+        assert_eq!(state.delta_link.as_deref(), Some("delta"));
+        assert_eq!(state.pending_link, None);
+        assert_eq!(state.last_sync_at, Some(1_700_000_000));
+
+        index.reset_account("A", "novo", DeltaScope::Drive).unwrap();
+        let state = index.sync_state("A").unwrap().unwrap();
+        assert_eq!(state.base_item_id.as_deref(), Some("novo"));
+        assert_eq!(state.scope, DeltaScope::Drive);
+        assert_eq!(state.delta_link, None);
+        assert!(!index.counts().unwrap().contains_key("A"));
+    }
+
+    #[test]
+    fn rebuilding_200k_items_is_fast_enough() {
+        let index = Index::open_in_memory().unwrap();
+        index.reset_account("A", "a0", DeltaScope::Folder).unwrap();
+        let mut items = vec![base("a0")];
+        for folder in 0..200 {
+            items.push(item(
+                &format!("d{folder}"),
+                "a0",
+                &format!("pasta {folder}"),
+                true,
+            ));
+            for file in 0..1000 {
+                items.push(item(
+                    &format!("f{folder}-{file}"),
+                    &format!("d{folder}"),
+                    &format!("jogo {file}.7z"),
+                    false,
+                ));
+            }
+        }
+        let started = std::time::Instant::now();
+        for page in items.chunks(200) {
+            index.apply("A", page).unwrap();
+        }
+        index.rebuild_paths("A", "a0").unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(index.counts().unwrap()["A"].files, 200_000);
+        assert_eq!(index.children("pasta 7").unwrap().len(), 1000);
+        // Folga grande para máquinas de CI lentas e build de debug.
+        assert!(elapsed.as_secs() < 60, "{elapsed:?}");
+    }
+}

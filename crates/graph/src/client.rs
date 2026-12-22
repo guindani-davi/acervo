@@ -8,12 +8,16 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 use crate::error::{GraphError, Result};
-use crate::models::{ApiErrorBody, Drive, DriveItem, Page, User};
+use crate::models::{ApiErrorBody, DeltaPage, Drive, DriveItem, Page, User};
 
 pub const DEFAULT_BASE_URL: &str = "https://graph.microsoft.com/v1.0/";
 
 /// Campos pedidos ao listar pastas (o resto não é usado e só pesaria na resposta).
 const ITEM_FIELDS: &str = "id,name,size,folder,file,lastModifiedDateTime";
+
+/// Campos pedidos ao delta: os da listagem mais o pai, a marca de apagado e a de raiz.
+const DELTA_FIELDS: &str =
+    "id,name,size,folder,file,lastModifiedDateTime,parentReference,deleted,root";
 
 /// Tentativas em respostas 429/503/504 antes de desistir.
 const MAX_ATTEMPTS: u32 = 4;
@@ -80,6 +84,37 @@ impl GraphClient {
         Ok(items)
     }
 
+    /// Um item pelo caminho a partir da raiz (ex.: a pasta-base `Acervo`).
+    pub async fn item_by_path(&self, token: &str, path: &str) -> Result<DriveItem> {
+        let mut url = self.url(&path_resource(path, ""));
+        url.query_pairs_mut().append_pair("$select", DELTA_FIELDS);
+        self.get_json(token, url)
+            .await
+            .map_err(|error| match error {
+                GraphError::NotFound(_) => GraphError::NotFound(format!("/{path}")),
+                other => other,
+            })
+    }
+
+    /// Primeira página do delta de uma pasta (`folder_id`) ou do OneDrive inteiro (`None`).
+    pub fn delta_start(&self, folder_id: Option<&str>) -> Url {
+        let resource = match folder_id {
+            Some(id) => format!("me/drive/items/{}/delta", utf8_percent_encode(id, SEGMENT)),
+            None => "me/drive/root/delta".into(),
+        };
+        let mut url = self.url(&resource);
+        url.query_pairs_mut().append_pair("$select", DELTA_FIELDS);
+        url
+    }
+
+    /// Uma página do delta. `410 Gone` vira [`GraphError::ResyncRequired`].
+    pub async fn delta_page(&self, token: &str, url: &Url) -> Result<DeltaPage> {
+        match self.get_json(token, url.clone()).await {
+            Err(GraphError::Api { status: 410, .. }) => Err(GraphError::ResyncRequired),
+            other => other,
+        }
+    }
+
     fn url(&self, resource: &str) -> Url {
         self.base_url
             .join(resource)
@@ -115,15 +150,20 @@ impl GraphClient {
 
 /// `me/drive/root/children` ou `me/drive/root:/A/B:/children`.
 fn children_resource(path: &str) -> String {
+    path_resource(path, "/children")
+}
+
+/// `me/drive/root{suffix}` ou `me/drive/root:/A/B:{suffix}`, com cada segmento escapado.
+fn path_resource(path: &str, suffix: &str) -> String {
     let segments: Vec<String> = path
         .split('/')
         .filter(|segment| !segment.is_empty())
         .map(|segment| utf8_percent_encode(segment, SEGMENT).to_string())
         .collect();
     if segments.is_empty() {
-        "me/drive/root/children".into()
+        format!("me/drive/root{suffix}")
     } else {
-        format!("me/drive/root:/{}:/children", segments.join("/"))
+        format!("me/drive/root:/{}:{suffix}", segments.join("/"))
     }
 }
 
@@ -268,6 +308,77 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(error, GraphError::NotFound(path) if path == "/Acervo"));
+    }
+
+    #[tokio::test]
+    async fn reads_delta_pages_with_hashes_and_deletions() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/me/drive/items/base!1/delta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": [
+                    { "id": "f1", "name": "a.7z", "size": 9, "parentReference": { "id": "base!1" },
+                      "file": { "hashes": { "sha1Hash": "AB", "quickXorHash": "qx" } } },
+                    { "id": "f2", "name": "velho.7z", "parentReference": { "id": "base!1" },
+                      "deleted": { "state": "deleted" } }
+                ],
+                "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/drive/items/base!1/delta?token=t1"
+            })))
+            .mount(&server)
+            .await;
+        let client = client_for(&server);
+
+        let start = client.delta_start(Some("base!1"));
+        let page = client.delta_page("tk", &start).await.unwrap();
+
+        assert!(start.query().unwrap().contains("parentReference"));
+        assert_eq!(page.value.len(), 2);
+        assert_eq!(page.value[0].parent_id(), Some("base!1"));
+        assert_eq!(
+            page.value[0].hashes().unwrap().sha1_hash.as_deref(),
+            Some("AB")
+        );
+        assert!(page.value[1].is_deleted());
+        assert!(page.delta_link.unwrap().contains("token=t1"));
+    }
+
+    #[tokio::test]
+    async fn expired_delta_link_requires_resync() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(410).set_body_json(serde_json::json!({
+                "error": { "code": "resyncRequired", "message": "resync" }
+            })))
+            .mount(&server)
+            .await;
+        let client = client_for(&server);
+
+        let error = client
+            .delta_page("tk", &client.delta_start(None))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, GraphError::ResyncRequired));
+    }
+
+    #[tokio::test]
+    async fn finds_base_folder_by_path() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/me/drive/root:/Acervo:"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "base!1", "name": "Acervo", "folder": { "childCount": 4 }
+            })))
+            .mount(&server)
+            .await;
+
+        let item = client_for(&server)
+            .item_by_path("tk", "Acervo")
+            .await
+            .unwrap();
+
+        assert_eq!(item.id, "base!1");
+        assert!(item.is_folder());
     }
 
     #[tokio::test(start_paused = true)]

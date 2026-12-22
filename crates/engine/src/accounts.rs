@@ -9,7 +9,7 @@ use graph::{AuthConfig, GraphClient, GraphError, OAuthClient, TokenSet};
 use tokio::sync::Notify;
 use url::Url;
 
-use crate::config::{AccountRecord, AppConfig, ConfigFile, DEFAULT_BASE_FOLDER};
+use crate::config::{AccountRecord, ConfigFile, ConfigStore, DEFAULT_BASE_FOLDER};
 use crate::dto::{AccountStatus, AccountSummary, FolderEntry, FolderListing, QuotaInfo};
 use crate::error::{EngineError, Result};
 use crate::paths::AppPaths;
@@ -21,8 +21,7 @@ pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 pub struct AccountService {
     oauth: OAuthClient,
     graph: GraphClient,
-    config_file: ConfigFile,
-    config: Mutex<AppConfig>,
+    config: Arc<ConfigStore>,
     tokens: Arc<dyn TokenStore>,
     /// Access tokens em memória, por conta. Também serializa as renovações.
     sessions: tokio::sync::Mutex<HashMap<String, TokenSet>>,
@@ -34,15 +33,13 @@ impl AccountService {
     pub fn new(
         oauth: OAuthClient,
         graph: GraphClient,
-        config_file: ConfigFile,
+        config: Arc<ConfigStore>,
         tokens: Arc<dyn TokenStore>,
     ) -> Result<Self> {
-        let config = config_file.load()?;
         Ok(Self {
             oauth,
             graph,
-            config_file,
-            config: Mutex::new(config),
+            config,
             tokens,
             sessions: tokio::sync::Mutex::new(HashMap::new()),
             pending_login: Mutex::new(None),
@@ -51,8 +48,13 @@ impl AccountService {
 
     /// Serviço real: configuração nas pastas do sistema, tokens no cofre do sistema.
     pub fn for_system(paths: &AppPaths) -> Result<Self> {
-        let config_file = ConfigFile::new(paths.config_file());
-        let client_id = config_file.load()?.client_id;
+        let config = Arc::new(ConfigStore::load(ConfigFile::new(paths.config_file()))?);
+        Self::for_system_with(config)
+    }
+
+    /// Como [`Self::for_system`], com a configuração já carregada (compartilhada com outros serviços).
+    pub fn for_system_with(config: Arc<ConfigStore>) -> Result<Self> {
+        let client_id = config.get().client_id;
         let http = reqwest::Client::builder()
             .user_agent(concat!("Acervo/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(15))
@@ -62,7 +64,7 @@ impl AccountService {
         Self::new(
             OAuthClient::new(http.clone(), auth),
             GraphClient::new(http),
-            config_file,
+            config,
             Arc::new(KeyringTokenStore),
         )
     }
@@ -120,15 +122,14 @@ impl AccountService {
     /// Desconecta a conta: apaga o refresh token e tira da configuração. Os arquivos no OneDrive
     /// não são tocados.
     pub async fn remove_account(&self, account_id: &str) -> Result<()> {
-        {
-            let mut config = self.config.lock().expect("lock");
+        self.config.update(|config| {
             let before = config.accounts.len();
             config.accounts.retain(|record| record.id != account_id);
             if config.accounts.len() == before {
                 return Err(EngineError::AccountNotFound);
             }
-            self.config_file.save(&config)?;
-        }
+            Ok(())
+        })?;
         self.sessions.lock().await.remove(account_id);
         self.tokens.delete(account_id)
     }
@@ -231,27 +232,33 @@ impl AccountService {
 
     /// Grava a conta; se já existia, mantém a pasta-base escolhida.
     fn upsert_record(&self, mut record: AccountRecord) -> Result<AccountRecord> {
-        let mut config = self.config.lock().expect("lock");
-        match config
-            .accounts
-            .iter_mut()
-            .find(|existing| existing.id == record.id)
-        {
-            Some(existing) => {
-                record.base_folder = existing.base_folder.clone();
-                *existing = record.clone();
+        self.config.update(|config| {
+            match config
+                .accounts
+                .iter_mut()
+                .find(|existing| existing.id == record.id)
+            {
+                Some(existing) => {
+                    record.base_folder = existing.base_folder.clone();
+                    *existing = record.clone();
+                }
+                None => config.accounts.push(record.clone()),
             }
-            None => config.accounts.push(record.clone()),
-        }
-        self.config_file.save(&config)?;
-        Ok(record)
+            Ok(record)
+        })
     }
 
-    fn records(&self) -> Vec<AccountRecord> {
-        self.config.lock().expect("lock").accounts.clone()
+    /// As contas conectadas, na ordem em que foram adicionadas.
+    pub fn records(&self) -> Vec<AccountRecord> {
+        self.config.get().accounts
     }
 
-    fn record(&self, account_id: &str) -> Result<AccountRecord> {
+    /// O cliente do Graph, para outros serviços usarem com [`Self::access_token`].
+    pub fn graph(&self) -> &GraphClient {
+        &self.graph
+    }
+
+    pub fn record(&self, account_id: &str) -> Result<AccountRecord> {
         self.records()
             .into_iter()
             .find(|record| record.id == account_id)
@@ -331,7 +338,10 @@ mod tests {
                     http,
                     Url::parse(&format!("{}/v1.0/", self.server.uri())).unwrap(),
                 ),
-                ConfigFile::new(self.dir.path().join("config.toml")),
+                Arc::new(
+                    ConfigStore::load(ConfigFile::new(self.dir.path().join("config.toml")))
+                        .unwrap(),
+                ),
                 self.tokens.clone(),
             )
             .unwrap()

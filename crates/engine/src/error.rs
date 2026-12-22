@@ -28,6 +28,12 @@ pub enum EngineError {
 
     #[error("não foi possível ler ou gravar a configuração: {0}")]
     Config(String),
+
+    #[error("erro no índice local: {0}")]
+    Index(String),
+
+    #[error("a pasta {0} não existe no acervo")]
+    PathNotFound(String),
 }
 
 impl EngineError {
@@ -44,6 +50,8 @@ impl EngineError {
             Self::Graph(_) => "graph",
             Self::Credentials(_) => "credentials",
             Self::Config(_) => "config",
+            Self::Index(_) => "index",
+            Self::PathNotFound(_) => "path_not_found",
         }
     }
 }

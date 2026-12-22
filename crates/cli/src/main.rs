@@ -1,12 +1,14 @@
-//! `acervo-cli`: as mesmas operações da tela Contas, pela linha de comando.
+//! `acervo-cli`: as mesmas operações do app, pela linha de comando.
 
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use engine::accounts::LOGIN_TIMEOUT;
-use engine::dto::{AccountStatus, AccountSummary};
+use engine::dto::{AccountStatus, AccountSummary, SyncState, SyncStatus};
 use engine::paths::AppPaths;
-use engine::{AccountService, EngineError};
+use engine::sync::SyncObserver;
+use engine::{AccountService, Engine, EngineError};
 
 #[derive(Parser)]
 #[command(name = "acervo-cli", version, about = "Diagnóstico do Acervo")]
@@ -29,6 +31,39 @@ enum Command {
         #[arg(default_value = "")]
         path: String,
     },
+    /// Atualiza o índice com as mudanças de todas as contas
+    Sync,
+    /// Lista uma pasta do acervo unificado (do índice, sem consultar o OneDrive)
+    Tree {
+        #[arg(default_value = "")]
+        path: String,
+    },
+    /// Busca por nome no acervo inteiro
+    Find { query: Vec<String> },
+    /// Caminhos que existem em mais de uma conta
+    Collisions,
+    /// Números do índice por conta, incluindo quantos arquivos trouxeram cada hash
+    Stats,
+}
+
+/// Mostra o andamento da sincronização no terminal.
+struct Progress;
+
+impl SyncObserver for Progress {
+    fn status_changed(&self, status: &SyncStatus) {
+        match &status.state {
+            SyncState::Syncing { items_seen } if *items_seen > 0 => {
+                eprintln!("{}: {items_seen} itens lidos…", status.email)
+            }
+            SyncState::Syncing { .. } => eprintln!("{}: sincronizando…", status.email),
+            SyncState::Idle => eprintln!("{}: em dia", status.email),
+            SyncState::NeedsLogin => eprintln!("{}: precisa entrar de novo", status.email),
+            SyncState::BaseMissing => eprintln!("{}: a pasta-base não existe", status.email),
+            SyncState::Error { message } => eprintln!("{}: erro: {message}", status.email),
+        }
+    }
+
+    fn library_changed(&self) {}
 }
 
 #[tokio::main]
@@ -49,7 +84,8 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<(), EngineError> {
     let paths = AppPaths::system()
         .ok_or_else(|| EngineError::Config("pasta de configuração não encontrada".into()))?;
-    let service = AccountService::for_system(&paths)?;
+    let engine = Engine::for_system(&paths, Arc::new(Progress))?;
+    let service = &*engine.accounts;
 
     match cli.command {
         Command::Accounts => {
@@ -75,12 +111,12 @@ async fn run(cli: Cli) -> Result<(), EngineError> {
             print_account(&account);
         }
         Command::Logout { account } => {
-            let id = resolve(&service, &account).await?;
-            service.remove_account(&id).await?;
+            let id = resolve(service, &account).await?;
+            engine.remove_account(&id).await?;
             println!("Conta desconectada.");
         }
         Command::Ls { account, path } => {
-            let id = resolve(&service, &account).await?;
+            let id = resolve(service, &account).await?;
             let listing = service.list_folder(&id, &path).await?;
             for entry in listing.entries {
                 if entry.is_folder {
@@ -94,8 +130,76 @@ async fn run(cli: Cli) -> Result<(), EngineError> {
                 }
             }
         }
+        Command::Sync => engine.sync.sync_all().await,
+        Command::Tree { path } => {
+            let listing = engine.library.list(&path)?;
+            for entry in listing.entries {
+                let size = format_size(entry.size);
+                let accounts = emails(&listing.accounts, &entry.accounts);
+                let mark = if entry.collision { "  ! colisão" } else { "" };
+                let slash = if entry.is_folder { "/" } else { "" };
+                println!("{size:>10}  {}{slash}  [{accounts}]{mark}", entry.name);
+            }
+        }
+        Command::Find { query } => {
+            let results = engine.library.search(&query.join(" "))?;
+            for entry in &results.entries {
+                let slash = if entry.is_folder { "/" } else { "" };
+                println!("{:>10}  {}{slash}", format_size(entry.size), entry.path);
+            }
+            if results.truncated {
+                println!("(mostrando os {} primeiros)", results.entries.len());
+            }
+        }
+        Command::Collisions => {
+            let report = engine.library.collisions()?;
+            if report.collisions.is_empty() {
+                println!("Nenhum caminho repetido entre as contas.");
+            }
+            for collision in report.collisions {
+                println!("{}", collision.path);
+                for item in collision.items {
+                    let kind = if item.is_folder { "pasta" } else { "arquivo" };
+                    let email = emails(&report.accounts, std::slice::from_ref(&item.account_id));
+                    println!("    {email}: {kind}, {}", format_size(item.size));
+                }
+            }
+        }
+        Command::Stats => {
+            let overview = engine.library.overview()?;
+            for account in &overview.accounts {
+                println!(
+                    "{}: {} arquivos, {} pastas, {}  (hashes: crc32 {}, sha1 {}, quickXor {})",
+                    account.email,
+                    account.files,
+                    account.folders,
+                    format_size(account.size),
+                    account.with_crc32,
+                    account.with_sha1,
+                    account.with_quick_xor
+                );
+            }
+            println!(
+                "Total: {} arquivos, {} · {} colisões",
+                overview.files,
+                format_size(overview.size),
+                overview.collisions
+            );
+        }
     }
     Ok(())
+}
+
+fn emails(accounts: &[engine::dto::AccountRef], ids: &[String]) -> String {
+    ids.iter()
+        .map(|id| {
+            accounts
+                .iter()
+                .find(|account| &account.id == id)
+                .map_or(id.as_str(), |account| account.email.as_str())
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 async fn resolve(service: &AccountService, account: &str) -> Result<String, EngineError> {

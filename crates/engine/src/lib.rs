@@ -1,15 +1,24 @@
 //! Núcleo do Acervo, independente de sistema operacional e de interface.
 //!
-//! Na fase 0: contas conectadas ([`accounts`]), configuração em disco ([`config`]) e refresh
-//! tokens guardados no cofre do sistema ([`tokens`]). Os tipos de [`dto`] são os que a interface
-//! recebe, exportados para TypeScript pelo `ts-rs`.
+//! - contas conectadas ([`accounts`]), configuração em disco ([`config`]) e refresh tokens no
+//!   cofre do sistema ([`tokens`]);
+//! - o índice local em SQLite ([`index`]), mantido pelo delta do OneDrive ([`sync`]) e lido como
+//!   um acervo só ([`library`]);
+//! - [`runtime::Engine`] junta tudo para o app e a CLI.
+//!
+//! Os tipos de [`dto`] são os que a interface recebe, exportados para TypeScript pelo `ts-rs`.
 
 pub mod accounts;
 pub mod config;
 pub mod dto;
 pub mod error;
+pub mod index;
+pub mod library;
 pub mod paths;
+pub mod runtime;
+pub mod sync;
 pub mod tokens;
 
 pub use accounts::AccountService;
 pub use error::{EngineError, Result};
+pub use runtime::Engine;

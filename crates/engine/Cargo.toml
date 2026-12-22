@@ -20,6 +20,8 @@ toml.workspace = true
 directories.workspace = true
 ts-rs.workspace = true
 futures.workspace = true
+rusqlite.workspace = true
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 wiremock.workspace = true

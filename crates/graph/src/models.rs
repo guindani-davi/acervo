@@ -64,11 +64,31 @@ pub struct DriveItem {
     pub folder: Option<FolderFacet>,
     #[serde(default)]
     pub file: Option<FileFacet>,
+    #[serde(default)]
+    pub parent_reference: Option<ParentReference>,
+    /// Presente nos resultados do delta quando o item foi apagado.
+    #[serde(default)]
+    pub deleted: Option<serde_json::Value>,
+    /// Presente só no item raiz do OneDrive.
+    #[serde(default)]
+    pub root: Option<serde_json::Value>,
 }
 
 impl DriveItem {
     pub fn is_folder(&self) -> bool {
-        self.folder.is_some()
+        self.folder.is_some() || self.root.is_some()
+    }
+
+    pub fn is_deleted(&self) -> bool {
+        self.deleted.is_some()
+    }
+
+    pub fn parent_id(&self) -> Option<&str> {
+        self.parent_reference.as_ref()?.id.as_deref()
+    }
+
+    pub fn hashes(&self) -> Option<&Hashes> {
+        self.file.as_ref()?.hashes.as_ref()
     }
 }
 
@@ -84,6 +104,40 @@ pub struct FolderFacet {
 pub struct FileFacet {
     #[serde(default)]
     pub mime_type: Option<String>,
+    #[serde(default)]
+    pub hashes: Option<Hashes>,
+}
+
+/// Hashes do conteúdo. Quais vêm em contas pessoais varia; o índice registra o que chegar.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Hashes {
+    #[serde(default)]
+    pub crc32_hash: Option<String>,
+    #[serde(default)]
+    pub sha1_hash: Option<String>,
+    #[serde(default)]
+    pub quick_xor_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParentReference {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub drive_id: Option<String>,
+}
+
+/// Uma página do delta: os itens que mudaram e o link para continuar (`next_link`) ou, na
+/// última página, o link para a próxima sincronização (`delta_link`).
+#[derive(Debug, Deserialize)]
+pub struct DeltaPage {
+    pub value: Vec<DriveItem>,
+    #[serde(rename = "@odata.nextLink", default)]
+    pub next_link: Option<String>,
+    #[serde(rename = "@odata.deltaLink", default)]
+    pub delta_link: Option<String>,
 }
 
 /// Página de uma coleção (`value` + `@odata.nextLink`).

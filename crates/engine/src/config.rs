@@ -1,6 +1,7 @@
 //! `config.toml`: as contas conectadas e as preferências. Não guarda tokens.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -9,14 +10,28 @@ use crate::error::{EngineError, Result};
 /// Pasta na raiz de cada OneDrive que forma o acervo.
 pub const DEFAULT_BASE_FOLDER: &str = "Acervo";
 
+/// Intervalo padrão entre sincronizações, em minutos.
+pub const DEFAULT_SYNC_INTERVAL_MINUTES: u32 = 5;
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct AppConfig {
     /// Troca o client ID padrão (registro próprio no Entra).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    /// Minutos entre uma sincronização e outra (`None` = padrão).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_interval_minutes: Option<u32>,
     #[serde(default, rename = "account")]
     pub accounts: Vec<AccountRecord>,
+}
+
+impl AppConfig {
+    pub fn sync_interval_minutes(&self) -> u32 {
+        self.sync_interval_minutes
+            .unwrap_or(DEFAULT_SYNC_INTERVAL_MINUTES)
+            .clamp(1, 24 * 60)
+    }
 }
 
 /// Uma conta conectada.
@@ -76,6 +91,38 @@ impl ConfigFile {
     }
 }
 
+/// A configuração em memória, compartilhada entre os serviços, gravada no arquivo a cada mudança.
+#[derive(Debug)]
+pub struct ConfigStore {
+    file: ConfigFile,
+    config: Mutex<AppConfig>,
+}
+
+impl ConfigStore {
+    pub fn load(file: ConfigFile) -> Result<Self> {
+        let config = file.load()?;
+        Ok(Self {
+            file,
+            config: Mutex::new(config),
+        })
+    }
+
+    /// Uma cópia da configuração atual.
+    pub fn get(&self) -> AppConfig {
+        self.config.lock().expect("lock da configuração").clone()
+    }
+
+    /// Altera e grava. Se a gravação falhar, a memória volta ao que era.
+    pub fn update<T>(&self, change: impl FnOnce(&mut AppConfig) -> Result<T>) -> Result<T> {
+        let mut config = self.config.lock().expect("lock da configuração");
+        let mut next = config.clone();
+        let value = change(&mut next)?;
+        self.file.save(&next)?;
+        *config = next;
+        Ok(value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,6 +140,7 @@ mod tests {
         let file = ConfigFile::new(dir.path().join("sub/config.toml"));
         let config = AppConfig {
             client_id: None,
+            sync_interval_minutes: Some(10),
             accounts: vec![AccountRecord {
                 id: "u1".into(),
                 email: "a@outlook.com".into(),
@@ -106,6 +154,34 @@ mod tests {
         assert_eq!(file.load().unwrap(), config);
         let text = std::fs::read_to_string(file.path()).unwrap();
         assert!(text.contains("[[account]]"), "{text}");
+    }
+
+    #[test]
+    fn sync_interval_has_default_and_limits() {
+        let mut config = AppConfig::default();
+        assert_eq!(config.sync_interval_minutes(), 5);
+        config.sync_interval_minutes = Some(0);
+        assert_eq!(config.sync_interval_minutes(), 1);
+    }
+
+    #[test]
+    fn failed_save_keeps_previous_config() {
+        let dir = tempfile::tempdir().unwrap();
+        // Um diretório no lugar do arquivo faz a gravação falhar.
+        std::fs::create_dir(dir.path().join("config.toml")).unwrap();
+        std::fs::create_dir(dir.path().join("config.toml.tmp")).unwrap();
+        let store = ConfigStore {
+            file: ConfigFile::new(dir.path().join("config.toml")),
+            config: Mutex::new(AppConfig::default()),
+        };
+
+        let result = store.update(|config| {
+            config.sync_interval_minutes = Some(30);
+            Ok(())
+        });
+
+        assert!(result.is_err());
+        assert_eq!(store.get().sync_interval_minutes, None);
     }
 
     #[test]

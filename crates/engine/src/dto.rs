@@ -113,3 +113,158 @@ impl From<crate::EngineError> for CommandError {
         }
     }
 }
+
+// ---- Fase 1: sincronização e acervo unificado ----
+
+/// Sincronização de uma conta, como aparece no Início.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SyncStatus {
+    pub account_id: String,
+    pub email: String,
+    pub state: SyncState,
+    /// Fim da última sincronização completa, em milissegundos desde 1970.
+    #[ts(type = "number | null")]
+    pub last_sync_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[ts(export)]
+pub enum SyncState {
+    Idle,
+    /// Lendo as mudanças do OneDrive; `items_seen` conta os itens recebidos até agora.
+    Syncing {
+        #[serde(rename = "itemsSeen")]
+        #[ts(type = "number", rename = "itemsSeen")]
+        items_seen: u64,
+    },
+    NeedsLogin,
+    /// A pasta-base não existe na conta.
+    BaseMissing,
+    Error {
+        message: String,
+    },
+}
+
+/// Uma conta, para a interface ligar IDs a e-mails e cores (a ordem é a das contas).
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AccountRef {
+    pub id: String,
+    pub email: String,
+}
+
+/// Um item da árvore unificada. Pastas com o mesmo caminho em várias contas viram uma entrada
+/// só, com todas as contas em `accounts`.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct LibraryEntry {
+    pub name: String,
+    /// Caminho relativo ao acervo.
+    pub path: String,
+    pub is_folder: bool,
+    #[ts(type = "number")]
+    pub size: u64,
+    pub modified_at: Option<String>,
+    pub accounts: Vec<String>,
+    /// O mesmo caminho existe como arquivo em mais de uma conta.
+    pub collision: bool,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct LibraryListing {
+    pub path: String,
+    pub entries: Vec<LibraryEntry>,
+    pub accounts: Vec<AccountRef>,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SearchResults {
+    pub query: String,
+    pub entries: Vec<LibraryEntry>,
+    /// Havia mais resultados que o limite.
+    pub truncated: bool,
+    pub accounts: Vec<AccountRef>,
+}
+
+/// Um caminho que existe em mais de uma conta, com o que cada uma tem nele.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Collision {
+    pub path: String,
+    pub items: Vec<CollisionItem>,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CollisionItem {
+    pub account_id: String,
+    pub path: String,
+    pub is_folder: bool,
+    #[ts(type = "number")]
+    pub size: u64,
+    pub modified_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CollisionReport {
+    pub collisions: Vec<Collision>,
+    pub accounts: Vec<AccountRef>,
+}
+
+/// Números do índice, para o Início.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct LibraryOverview {
+    #[ts(type = "number")]
+    pub files: u64,
+    #[ts(type = "number")]
+    pub folders: u64,
+    #[ts(type = "number")]
+    pub size: u64,
+    #[ts(type = "number")]
+    pub collisions: u64,
+    pub accounts: Vec<AccountOverview>,
+}
+
+/// Números de uma conta no índice, com quantos arquivos trouxeram cada hash.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AccountOverview {
+    pub account_id: String,
+    pub email: String,
+    #[ts(type = "number")]
+    pub files: u64,
+    #[ts(type = "number")]
+    pub folders: u64,
+    #[ts(type = "number")]
+    pub size: u64,
+    #[ts(type = "number")]
+    pub with_crc32: u64,
+    #[ts(type = "number")]
+    pub with_sha1: u64,
+    #[ts(type = "number")]
+    pub with_quick_xor: u64,
+}
+
+/// Preferências editáveis em Configurações.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Settings {
+    pub sync_interval_minutes: u32,
+}

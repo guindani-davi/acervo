@@ -13,4 +13,4 @@ pub mod models;
 pub use auth::{AuthConfig, AuthorizationRequest, OAuthClient, TokenSet};
 pub use client::GraphClient;
 pub use error::GraphError;
-pub use models::{Drive, DriveItem, Quota, User};
+pub use models::{DeltaPage, Drive, DriveItem, Hashes, Quota, User};

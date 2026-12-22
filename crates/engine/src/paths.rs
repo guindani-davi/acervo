@@ -21,4 +21,9 @@ impl AppPaths {
     pub fn config_file(&self) -> PathBuf {
         self.config_dir.join("config.toml")
     }
+
+    /// O índice do acervo. Pode ser apagado: é refeito na próxima sincronização.
+    pub fn index_file(&self) -> PathBuf {
+        self.data_dir.join("index.sqlite3")
+    }
 }

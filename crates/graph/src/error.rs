@@ -19,6 +19,10 @@ pub enum GraphError {
     NotFound(String),
 
     /// O Graph continuou limitando as chamadas depois das novas tentativas.
+    /// O link do delta expirou (410): é preciso sincronizar tudo de novo.
+    #[error("o OneDrive pediu uma sincronização completa")]
+    ResyncRequired,
+
     #[error("o OneDrive está limitando as chamadas; tente de novo em instantes")]
     Throttled,
 
