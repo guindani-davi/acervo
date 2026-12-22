@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/graph", "crates/engine", "crates/cli", "app"]
+members = ["crates/graph", "crates/engine", "crates/mount", "crates/cli", "app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,7 +11,8 @@ publish = false
 [workspace.dependencies]
 graph = { path = "crates/graph" }
 engine = { path = "crates/engine" }
-tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+mount = { path = "crates/mount" }
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
 reqwest = { version = "0.13", features = ["json", "form", "query"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

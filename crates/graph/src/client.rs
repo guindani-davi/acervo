@@ -96,6 +96,71 @@ impl GraphClient {
             })
     }
 
+    /// Link de download direto do conteúdo, já autenticado e válido por pouco tempo (cerca de
+    /// uma hora). Vem com o tamanho atual, para conferir se o arquivo mudou.
+    pub async fn download_url(&self, token: &str, item_id: &str) -> Result<(Url, u64)> {
+        #[derive(serde::Deserialize)]
+        struct Download {
+            #[serde(rename = "@microsoft.graph.downloadUrl")]
+            url: Option<String>,
+            #[serde(default)]
+            size: u64,
+        }
+        let mut url = self.url(&format!(
+            "me/drive/items/{}",
+            utf8_percent_encode(item_id, SEGMENT)
+        ));
+        url.query_pairs_mut()
+            .append_pair("$select", "id,size,@microsoft.graph.downloadUrl");
+        let download: Download = self.get_json(token, url).await?;
+        let url = download
+            .url
+            .and_then(|url| Url::parse(&url).ok())
+            .ok_or_else(|| GraphError::NotFound(format!("download de {item_id}")))?;
+        Ok((url, download.size))
+    }
+
+    /// Baixa o trecho `range` (fim exclusivo) de um link de [`Self::download_url`]. A resposta é
+    /// lida aos pedaços com `Response::chunk`. Link vencido vira [`GraphError::DownloadExpired`].
+    pub async fn download_range(&self, url: &Url, range: std::ops::Range<u64>) -> Result<Response> {
+        if range.is_empty() {
+            return Err(GraphError::Login("trecho vazio".into()));
+        }
+        let header = format!("bytes={}-{}", range.start, range.end - 1);
+        for attempt in 1..=MAX_ATTEMPTS {
+            // Link pré-autenticado: sem o token.
+            let response = self
+                .http
+                .get(url.clone())
+                .header(reqwest::header::RANGE, &header)
+                .send()
+                .await?;
+            let status = response.status();
+            if status == StatusCode::PARTIAL_CONTENT
+                || (status == StatusCode::OK && range.start == 0)
+            {
+                return Ok(response);
+            }
+            if status == StatusCode::OK {
+                return Err(GraphError::Api {
+                    status: status.as_u16(),
+                    code: "rangeIgnored".into(),
+                    message: "o servidor devolveu o arquivo inteiro em vez do trecho".into(),
+                });
+            }
+            if matches!(status.as_u16(), 401 | 403 | 404 | 410) {
+                return Err(GraphError::DownloadExpired);
+            }
+            if is_retryable(status) && attempt < MAX_ATTEMPTS {
+                let wait = retry_after(&response).unwrap_or_else(|| backoff(attempt));
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            return Err(api_error(status, response).await);
+        }
+        Err(GraphError::Throttled)
+    }
+
     /// Primeira página do delta de uma pasta (`folder_id`) ou do OneDrive inteiro (`None`).
     pub fn delta_start(&self, folder_id: Option<&str>) -> Url {
         let resource = match folder_id {
@@ -340,6 +405,46 @@ mod tests {
         );
         assert!(page.value[1].is_deleted());
         assert!(page.delta_link.unwrap().contains("token=t1"));
+    }
+
+    #[tokio::test]
+    async fn downloads_a_range_from_the_direct_link() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/me/drive/items/f1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "f1", "size": 10,
+                "@microsoft.graph.downloadUrl": format!("{}/dl/f1?tempauth=x", server.uri())
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/dl/f1"))
+            .and(wiremock::matchers::header("range", "bytes=2-5"))
+            .respond_with(ResponseTemplate::new(206).set_body_bytes(b"2345".to_vec()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/dl/old"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let client = client_for(&server);
+
+        let (url, size) = client.download_url("tk", "f1").await.unwrap();
+        let mut response = client.download_range(&url, 2..6).await.unwrap();
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.unwrap() {
+            body.extend_from_slice(&chunk);
+        }
+        let old = Url::parse(&format!("{}/dl/old", server.uri())).unwrap();
+
+        assert_eq!(size, 10);
+        assert_eq!(body, b"2345");
+        assert!(matches!(
+            client.download_range(&old, 0..4).await.unwrap_err(),
+            GraphError::DownloadExpired
+        ));
     }
 
     #[tokio::test]

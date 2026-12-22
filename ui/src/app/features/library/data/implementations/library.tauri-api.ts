@@ -1,12 +1,20 @@
 import type { Observable } from 'rxjs';
+import type { ActivitySnapshot } from '../../../../core/ipc/bindings/ActivitySnapshot';
 import type { CollisionReport } from '../../../../core/ipc/bindings/CollisionReport';
 import type { LibraryListing } from '../../../../core/ipc/bindings/LibraryListing';
+import type { MountStatus } from '../../../../core/ipc/bindings/MountStatus';
 import type { LibraryOverview } from '../../../../core/ipc/bindings/LibraryOverview';
 import type { SearchResults } from '../../../../core/ipc/bindings/SearchResults';
 import type { Settings } from '../../../../core/ipc/bindings/Settings';
 import type { SyncStatus } from '../../../../core/ipc/bindings/SyncStatus';
 import { command } from '../../../../core/ipc/command';
-import { event, LIBRARY_CHANGED_EVENT, SYNC_STATUS_EVENT } from '../../../../core/ipc/events';
+import {
+  ACTIVITY_CHANGED_EVENT,
+  event,
+  LIBRARY_CHANGED_EVENT,
+  MOUNT_STATUS_EVENT,
+  SYNC_STATUS_EVENT,
+} from '../../../../core/ipc/events';
 import { ILibraryApi } from '../i.library.api';
 
 /** Commands de `app/src/commands/library.rs` e eventos de `app/src/events.rs`. */
@@ -49,5 +57,25 @@ export class LibraryTauriApi extends ILibraryApi {
 
   public override libraryChanges(): Observable<void> {
     return event(LIBRARY_CHANGED_EVENT);
+  }
+
+  public override mountStatus(): Observable<MountStatus> {
+    return command('mount_status');
+  }
+
+  public override mountChanges(): Observable<MountStatus> {
+    return event(MOUNT_STATUS_EVENT);
+  }
+
+  public override openMountFolder(): Observable<void> {
+    return command('open_mount_folder');
+  }
+
+  public override activity(): Observable<ActivitySnapshot> {
+    return command('activity_snapshot');
+  }
+
+  public override activityChanges(): Observable<void> {
+    return event(ACTIVITY_CHANGED_EVENT);
   }
 }

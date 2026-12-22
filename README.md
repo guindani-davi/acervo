@@ -81,9 +81,26 @@ Comandos:
 | `find <texto>` | busca por nome no acervo inteiro |
 | `collisions` | caminhos que existem em mais de uma conta |
 | `stats` | números por conta, com quantos arquivos trouxeram cada hash |
+| `mount` | conecta a pasta do Acervo no Explorer até Ctrl-C (só Windows, com o app fechado) |
+| `unmount` | desfaz o registro da pasta no Windows |
 
 Usa a mesma configuração, o mesmo índice e o mesmo cofre de credenciais do app. Com o app aberto,
 os dois disputam o índice; prefira um de cada vez.
+
+## A pasta no Explorer (Windows)
+
+Ao abrir, o app registra `%USERPROFILE%\Acervo` como pasta sob demanda, do mesmo jeito que o
+OneDrive faz com a dele. Cada subpasta é preenchida quando é aberta, a partir do índice. Ao ler um
+arquivo, o app baixa só o trecho pedido, com pelo menos 4 MB de leitura antecipada. A tela
+Atividade mostra quanto cada programa baixou.
+
+- Na primeira vez, a pasta precisa estar vazia ou não existir.
+- Outro lugar: `mount-path = 'D:\Acervo'` no `config.toml`. Na próxima abertura, o registro
+  antigo é desfeito e o novo é criado.
+- Para tirar a pasta do Windows, feche o app e rode `acervo-cli unmount`. O que não estava baixado
+  some da pasta. O conteúdo no OneDrive não é tocado.
+- Por enquanto é só leitura: apagar ou renomear dentro da pasta é recusado.
+- Uma pasta que já foi aberta não recebe sozinha os arquivos novos do OneDrive. Isso vem na fase 3.
 
 ## Onde ficam os dados
 

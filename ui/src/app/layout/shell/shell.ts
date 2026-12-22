@@ -2,6 +2,7 @@ import { Component, inject, signal } from '@angular/core';
 import { RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
 import { isTauri } from '@tauri-apps/api/core';
 import {
+  LucideActivity,
   LucideCloud,
   LucideCopy,
   LucideFolderTree,
@@ -14,7 +15,7 @@ import { SyncStore } from '../../features/library/state/sync.store';
 interface NavItem {
   readonly path: string;
   readonly label: string;
-  readonly icon: 'home' | 'library' | 'collisions' | 'accounts';
+  readonly icon: 'home' | 'library' | 'activity' | 'collisions' | 'accounts';
 }
 
 /**
@@ -27,6 +28,7 @@ interface NavItem {
     RouterOutlet,
     RouterLink,
     RouterLinkActive,
+    LucideActivity,
     LucideCloud,
     LucideCopy,
     LucideFolderTree,
@@ -90,6 +92,9 @@ interface NavItem {
                     @case ('library') {
                       <svg lucideFolderTree></svg>
                     }
+                    @case ('activity') {
+                      <svg lucideActivity></svg>
+                    }
                     @case ('collisions') {
                       <svg lucideCopy></svg>
                     }
@@ -140,6 +145,7 @@ export class Shell {
   protected readonly nav: readonly NavItem[] = [
     { path: '/home', label: 'Início', icon: 'home' },
     { path: '/library', label: 'Explorar', icon: 'library' },
+    { path: '/activity', label: 'Atividade', icon: 'activity' },
     { path: '/collisions', label: 'Colisões', icon: 'collisions' },
     { path: '/accounts', label: 'Contas', icon: 'accounts' },
   ];

@@ -21,6 +21,10 @@ pub trait SyncObserver: Send + Sync {
     fn status_changed(&self, status: &SyncStatus);
     /// O conteúdo do índice mudou (vale recarregar as telas).
     fn library_changed(&self);
+    /// Downloads da pasta do Acervo começaram, avançaram ou terminaram.
+    fn activity_changed(&self) {}
+    /// A pasta do Acervo conectou, desconectou ou falhou.
+    fn mount_changed(&self, _status: &crate::dto::MountStatus) {}
 }
 
 /// Observador que não faz nada (CLI e testes).

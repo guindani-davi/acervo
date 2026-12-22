@@ -44,6 +44,10 @@ enum Command {
     Collisions,
     /// Números do índice por conta, incluindo quantos arquivos trouxeram cada hash
     Stats,
+    /// Conecta a pasta do Acervo no Explorer até Ctrl-C (só Windows; feche o app antes)
+    Mount,
+    /// Desfaz o registro da pasta do Acervo no Windows
+    Unmount,
 }
 
 /// Mostra o andamento da sincronização no terminal.
@@ -164,6 +168,35 @@ async fn run(cli: Cli) -> Result<(), EngineError> {
                     println!("    {email}: {kind}, {}", format_size(item.size));
                 }
             }
+        }
+        Command::Mount => {
+            let path = engine.mount_path();
+            let runtime = tokio::runtime::Handle::current();
+            let mounting = engine.clone();
+            tokio::task::spawn_blocking(move || mounting.start_mount(runtime, String::new()))
+                .await
+                .map_err(|error| EngineError::Config(error.to_string()))?;
+            match engine.mount_status() {
+                engine::dto::MountStatus::Active { .. } => {
+                    println!("Pasta conectada em {}. Ctrl-C para sair.", path.display());
+                    let _ = tokio::signal::ctrl_c().await;
+                    engine.stop_mount();
+                }
+                engine::dto::MountStatus::Unsupported => {
+                    return Err(EngineError::Config(
+                        "a pasta sob demanda só existe no Windows".into(),
+                    ));
+                }
+                engine::dto::MountStatus::Error { message, .. } => {
+                    return Err(EngineError::Config(message));
+                }
+                engine::dto::MountStatus::Off => {}
+            }
+        }
+        Command::Unmount => {
+            mount::unregister(&engine.mount_path())
+                .map_err(|error| EngineError::Config(error.to_string()))?;
+            println!("Registro desfeito. Arquivos baixados continuam na pasta.");
         }
         Command::Stats => {
             let overview = engine.library.overview()?;

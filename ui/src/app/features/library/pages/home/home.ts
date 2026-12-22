@@ -1,7 +1,7 @@
 import { DecimalPipe } from '@angular/common';
 import { Component, computed, inject } from '@angular/core';
 import { RouterLink } from '@angular/router';
-import { LucideRefreshCw, LucideTriangleAlert } from '@lucide/angular';
+import { LucideFolderOpen, LucideRefreshCw, LucideTriangleAlert } from '@lucide/angular';
 import { BytesPipe } from '../../../../core/formatting/bytes.pipe';
 import { swatchFor } from '../../../../ui/account-swatch';
 import { SyncStateLabel } from '../../components/sync-state-label';
@@ -15,6 +15,7 @@ import { SyncStore } from '../../state/sync.store';
     RouterLink,
     BytesPipe,
     SyncStateLabel,
+    LucideFolderOpen,
     LucideRefreshCw,
     LucideTriangleAlert,
   ],

@@ -1,5 +1,6 @@
 import { computed, DestroyRef, Injectable, inject, signal } from '@angular/core';
 import { rxResource, takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import type { MountStatus } from '../../../core/ipc/bindings/MountStatus';
 import type { SyncStatus } from '../../../core/ipc/bindings/SyncStatus';
 import { IpcError } from '../../../core/ipc/ipc-error';
 import { ILibraryApi } from '../data/i.library.api';
@@ -15,6 +16,7 @@ const CLOCK_TICK_MS = 30_000;
 export class SyncStore {
   private readonly api = inject(ILibraryApi);
   private readonly overrides = signal<ReadonlyMap<string, SyncStatus>>(new Map());
+  private readonly mountOverride = signal<MountStatus | null>(null);
 
   /** Aumenta a cada mudança no índice. */
   public readonly version = signal(0);
@@ -30,6 +32,13 @@ export class SyncStore {
     params: () => this.version(),
     stream: () => this.api.overview(),
   });
+
+  private readonly mountResource = rxResource({ stream: () => this.api.mountStatus() });
+
+  /** A pasta do Acervo no Explorer: o último evento, senão a consultada. */
+  public readonly mount = computed<MountStatus | null>(
+    () => this.mountOverride() ?? this.mountResource.value() ?? null,
+  );
 
   /** A situação de cada conta: a última que chegou por evento, senão a consultada. */
   public readonly statuses = computed<SyncStatus[]>(() => {
@@ -60,12 +69,20 @@ export class SyncStore {
         this.overrides.set(next);
       });
     this.api
+      .mountChanges()
+      .pipe(takeUntilDestroyed(destroyRef))
+      .subscribe((status) => this.mountOverride.set(status));
+    this.api
       .libraryChanges()
       .pipe(takeUntilDestroyed(destroyRef))
       .subscribe(() => this.bump());
 
     const clock = setInterval(() => this.now.set(Date.now()), CLOCK_TICK_MS);
     destroyRef.onDestroy(() => clearInterval(clock));
+  }
+
+  public openMountFolder(): void {
+    this.api.openMountFolder().subscribe();
   }
 
   public syncNow(): void {

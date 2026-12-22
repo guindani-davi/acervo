@@ -1,0 +1,123 @@
+<h1 class="text-2xl font-medium">Atividade</h1>
+<p class="text-secondary-ink mt-1 max-w-prose text-sm">
+  O que a pasta do Acervo baixou da nuvem desde que o app abriu. Cada leitura baixa só o trecho que
+  o programa pediu.
+</p>
+
+@if (store.error(); as error) {
+  <div class="alert alert-soft alert-error mt-8" role="alert">{{ error.message }}</div>
+} @else if (store.snapshot(); as snapshot) {
+  <section class="mt-8" aria-labelledby="active-title">
+    <h2 id="active-title" class="text-base font-medium">Baixando agora</h2>
+    @if (snapshot.active.length === 0) {
+      <p class="text-secondary-ink mt-2 text-sm">Nada no momento</p>
+    } @else {
+      <ul class="mt-3 flex flex-col gap-3">
+        @for (transfer of snapshot.active; track transfer.id) {
+          <li class="rounded-box border border-base-300 bg-base-100 p-4">
+            <div class="flex items-baseline justify-between gap-4">
+              <p class="truncate font-medium" [title]="transfer.path">{{ name(transfer.path) }}</p>
+              <p class="figure text-secondary-ink shrink-0 text-sm">
+                {{ transfer.bytesDone | bytes }} de {{ transfer.end - transfer.start | bytes }}
+              </p>
+            </div>
+            <progress
+              class="progress progress-primary mt-3 w-full"
+              [value]="percent(transfer)"
+              max="100"
+              [attr.aria-label]="'Progresso de ' + name(transfer.path)"
+            ></progress>
+            <p class="text-muted mt-2 text-xs">
+              {{ transfer.process ?? 'Programa desconhecido' }} · {{ share(transfer) }} ·
+              {{ store.email(transfer.accountId) }}
+            </p>
+          </li>
+        }
+      </ul>
+    }
+  </section>
+
+  <section class="mt-10" aria-labelledby="process-title">
+    <div class="flex items-baseline justify-between gap-4">
+      <h2 id="process-title" class="text-base font-medium">Por programa</h2>
+      <p class="text-secondary-ink text-sm tabular-nums">
+        {{ snapshot.totalBytes | bytes }} no total
+      </p>
+    </div>
+    @if (snapshot.processes.length === 0) {
+      <p class="text-secondary-ink mt-2 text-sm">Nenhum programa leu arquivos da pasta ainda</p>
+    } @else {
+      <div class="mt-3 overflow-x-auto rounded-box border border-base-300 bg-base-100">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Programa</th>
+              <th class="text-right">Baixado</th>
+              <th class="text-right">Leituras</th>
+              <th class="text-right">Arquivos</th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (process of snapshot.processes; track process.name) {
+              <tr>
+                <td>{{ process.name }}</td>
+                <td class="figure text-right">{{ process.bytes | bytes }}</td>
+                <td class="figure text-right">{{ process.reads }}</td>
+                <td class="figure text-right">{{ process.files }}</td>
+              </tr>
+            }
+          </tbody>
+        </table>
+      </div>
+    }
+  </section>
+
+  <section class="mt-10" aria-labelledby="recent-title">
+    <h2 id="recent-title" class="text-base font-medium">Recentes</h2>
+    @if (snapshot.recent.length === 0) {
+      <p class="text-secondary-ink mt-2 text-sm">Nenhum download terminado ainda</p>
+    } @else {
+      <div class="mt-3 overflow-x-auto rounded-box border border-base-300 bg-base-100">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Arquivo</th>
+              <th>Programa</th>
+              <th class="text-right">Baixado</th>
+              <th class="hidden md:table-cell">Quando</th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (transfer of snapshot.recent; track transfer.id) {
+              <tr>
+                <td class="max-w-0 w-full">
+                  <p class="truncate" [title]="transfer.path">{{ name(transfer.path) }}</p>
+                  <p class="figure text-muted truncate text-xs">{{ folder(transfer.path) }}</p>
+                  @if (transfer.error) {
+                    <p class="text-error mt-1 text-xs">{{ transfer.error }}</p>
+                  }
+                </td>
+                <td class="text-secondary-ink whitespace-nowrap">{{ transfer.process ?? '' }}</td>
+                <td class="whitespace-nowrap text-right">
+                  <p class="figure">{{ transfer.bytesDone | bytes }}</p>
+                  <p class="text-muted text-xs">{{ share(transfer) }}</p>
+                </td>
+                <td
+                  class="text-muted hidden whitespace-nowrap md:table-cell"
+                  [title]="transfer.finishedAt | date: 'dd/MM/yyyy HH:mm:ss'"
+                >
+                  {{ when(transfer) }}
+                </td>
+              </tr>
+            }
+          </tbody>
+        </table>
+      </div>
+    }
+  </section>
+} @else {
+  <div class="mt-8 flex flex-col gap-2" aria-busy="true">
+    <div class="skeleton h-20"></div>
+    <div class="skeleton h-32"></div>
+  </div>
+}

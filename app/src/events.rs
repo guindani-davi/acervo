@@ -1,11 +1,13 @@
 //! Eventos do núcleo para a interface (`ui/src/app/core/ipc/events.ts`).
 
-use engine::dto::SyncStatus;
+use engine::dto::{MountStatus, SyncStatus};
 use engine::sync::SyncObserver;
 use tauri::{AppHandle, Emitter};
 
 pub const SYNC_STATUS: &str = "sync-status";
 pub const LIBRARY_CHANGED: &str = "library-changed";
+pub const ACTIVITY_CHANGED: &str = "activity-changed";
+pub const MOUNT_STATUS: &str = "mount-status";
 
 pub struct TauriObserver(pub AppHandle);
 
@@ -19,6 +21,18 @@ impl SyncObserver for TauriObserver {
     fn library_changed(&self) {
         if let Err(error) = self.0.emit(LIBRARY_CHANGED, ()) {
             tracing::debug!(%error, "evento do acervo não enviado");
+        }
+    }
+
+    fn activity_changed(&self) {
+        if let Err(error) = self.0.emit(ACTIVITY_CHANGED, ()) {
+            tracing::debug!(%error, "evento de atividade não enviado");
+        }
+    }
+
+    fn mount_changed(&self, status: &MountStatus) {
+        if let Err(error) = self.0.emit(MOUNT_STATUS, status) {
+            tracing::debug!(%error, "evento da pasta não enviado");
         }
     }
 }

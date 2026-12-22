@@ -16,3 +16,4 @@ tokio.workspace = true
 clap.workspace = true
 open.workspace = true
 tracing-subscriber.workspace = true
+mount.workspace = true

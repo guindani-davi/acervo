@@ -11,6 +11,36 @@
   </button>
 </div>
 
+@if (sync.mount(); as mount) {
+  @switch (mount.kind) {
+    @case ('active') {
+      <div
+        class="mt-8 flex flex-wrap items-center justify-between gap-4 rounded-box border border-base-300 bg-base-100 p-5"
+      >
+        <div class="min-w-0">
+          <p class="text-secondary-ink text-sm">Pasta no Windows</p>
+          <p class="figure mt-1 truncate">{{ mount.path }}</p>
+        </div>
+        <button type="button" class="btn btn-sm" (click)="sync.openMountFolder()">
+          <svg lucideFolderOpen></svg>
+          Abrir no Explorer
+        </button>
+      </div>
+    }
+    @case ('error') {
+      <div class="alert alert-soft alert-warning mt-8" role="alert">
+        <div>
+          <p>A pasta {{ mount.path }} não conectou: {{ mount.message }}</p>
+          <p class="mt-1 text-sm">
+            Os arquivos continuam acessíveis aqui em Explorar. Se a pasta já existia com outros
+            arquivos, mova-os para outro lugar e abra o Acervo de novo.
+          </p>
+        </div>
+      </div>
+    }
+  }
+}
+
 @if (sync.overviewError(); as error) {
   <div class="alert alert-soft alert-error mt-8" role="alert">{{ error.message }}</div>
 }

@@ -39,6 +39,27 @@ describe('Home', () => {
     expect(text).toContain('1 caminho existe em mais de uma conta');
   });
 
+  it('mostra a pasta no Windows e abre no Explorer', async () => {
+    const { api, element } = await render();
+
+    expect(element.textContent).toContain('C:\\Users\\davi\\Acervo');
+    const open = [...element.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Abrir no Explorer'),
+    )!;
+    open.click();
+    expect(api.folderOpens).toBe(1);
+  });
+
+  it('explica quando a pasta não conectou', async () => {
+    const api = new LibraryFakeApi();
+    api.mount = { kind: 'error', path: 'C:\\Users\\davi\\Acervo', message: 'a pasta já existe' };
+    const { element } = await render(api);
+
+    expect(element.querySelector('[role=alert]')?.textContent).toContain(
+      'não conectou: a pasta já existe',
+    );
+  });
+
   it('pede sincronização pelo botão, que fica desligado enquanto sincroniza', async () => {
     const statuses = sampleStatuses().map((status) => ({
       ...status,

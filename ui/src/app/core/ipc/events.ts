@@ -4,6 +4,8 @@ import { Observable } from 'rxjs';
 /** Eventos emitidos pelo Rust (`app/src/events.rs`). */
 export const SYNC_STATUS_EVENT = 'sync-status';
 export const LIBRARY_CHANGED_EVENT = 'library-changed';
+export const ACTIVITY_CHANGED_EVENT = 'activity-changed';
+export const MOUNT_STATUS_EVENT = 'mount-status';
 
 /** Escuta um evento do Rust enquanto houver inscrição. */
 export function event<T>(name: string): Observable<T> {

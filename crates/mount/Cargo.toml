@@ -1,0 +1,15 @@
+[package]
+name = "mount"
+description = "A pasta do Acervo no Explorer do Windows (Cloud Files API), com arquivos sob demanda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+cloud-filter = "0.1"
+nt-time = "0.15"

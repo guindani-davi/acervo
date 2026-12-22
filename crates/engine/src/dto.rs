@@ -268,3 +268,80 @@ pub struct AccountOverview {
 pub struct Settings {
     pub sync_interval_minutes: u32,
 }
+
+// ---- Fase 2: pasta no Explorer e atividade ----
+
+/// A pasta do Acervo no Windows.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[ts(export)]
+pub enum MountStatus {
+    /// Ainda não tentou (logo ao abrir).
+    Off,
+    Active {
+        path: String,
+    },
+    /// Fora do Windows.
+    Unsupported,
+    Error {
+        path: String,
+        message: String,
+    },
+}
+
+/// Um download feito para atender a leitura de um programa.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Transfer {
+    #[ts(type = "number")]
+    pub id: u64,
+    /// Caminho relativo à pasta do Acervo.
+    pub path: String,
+    pub account_id: String,
+    /// Executável que leu (ex.: `retroarch.exe`).
+    pub process: Option<String>,
+    /// Trecho baixado, fim exclusivo.
+    #[ts(type = "number")]
+    pub start: u64,
+    #[ts(type = "number")]
+    pub end: u64,
+    #[ts(type = "number")]
+    pub file_size: u64,
+    #[ts(type = "number")]
+    pub bytes_done: u64,
+    /// Milissegundos desde 1970.
+    #[ts(type = "number")]
+    pub started_at: i64,
+    #[ts(type = "number | null")]
+    pub finished_at: Option<i64>,
+    pub error: Option<String>,
+}
+
+/// Quanto cada programa baixou desde que o app abriu.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ProcessUsage {
+    pub name: String,
+    #[ts(type = "number")]
+    pub bytes: u64,
+    #[ts(type = "number")]
+    pub reads: u64,
+    /// Arquivos diferentes lidos.
+    #[ts(type = "number")]
+    pub files: u64,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ActivitySnapshot {
+    pub active: Vec<Transfer>,
+    /// Os últimos terminados, do mais novo para o mais antigo.
+    pub recent: Vec<Transfer>,
+    pub processes: Vec<ProcessUsage>,
+    #[ts(type = "number")]
+    pub total_bytes: u64,
+    pub accounts: Vec<AccountRef>,
+}

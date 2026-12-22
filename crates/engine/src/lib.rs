@@ -9,11 +9,13 @@
 //! Os tipos de [`dto`] são os que a interface recebe, exportados para TypeScript pelo `ts-rs`.
 
 pub mod accounts;
+pub mod activity;
 pub mod config;
 pub mod dto;
 pub mod error;
 pub mod index;
 pub mod library;
+pub mod mount_backend;
 pub mod paths;
 pub mod runtime;
 pub mod sync;

@@ -1,6 +1,8 @@
 import type { Observable } from 'rxjs';
+import type { ActivitySnapshot } from '../../../core/ipc/bindings/ActivitySnapshot';
 import type { CollisionReport } from '../../../core/ipc/bindings/CollisionReport';
 import type { LibraryListing } from '../../../core/ipc/bindings/LibraryListing';
+import type { MountStatus } from '../../../core/ipc/bindings/MountStatus';
 import type { LibraryOverview } from '../../../core/ipc/bindings/LibraryOverview';
 import type { SearchResults } from '../../../core/ipc/bindings/SearchResults';
 import type { Settings } from '../../../core/ipc/bindings/Settings';
@@ -35,4 +37,19 @@ export abstract class ILibraryApi {
 
   /** O conteúdo do índice mudou. */
   public abstract libraryChanges(): Observable<void>;
+
+  /** A pasta do Acervo no Explorer. */
+  public abstract mountStatus(): Observable<MountStatus>;
+
+  /** Cada mudança na pasta do Acervo. */
+  public abstract mountChanges(): Observable<MountStatus>;
+
+  /** Abre a pasta do Acervo no Explorer. */
+  public abstract openMountFolder(): Observable<void>;
+
+  /** Downloads em andamento, os recentes e o total por programa. */
+  public abstract activity(): Observable<ActivitySnapshot>;
+
+  /** Algum download começou, avançou ou terminou. */
+  public abstract activityChanges(): Observable<void>;
 }

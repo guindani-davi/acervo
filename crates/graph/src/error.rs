@@ -19,6 +19,10 @@ pub enum GraphError {
     NotFound(String),
 
     /// O Graph continuou limitando as chamadas depois das novas tentativas.
+    /// O link de download venceu: é preciso pedir outro.
+    #[error("o link de download venceu")]
+    DownloadExpired,
+
     /// O link do delta expirou (410): é preciso sincronizar tudo de novo.
     #[error("o OneDrive pediu uma sincronização completa")]
     ResyncRequired,

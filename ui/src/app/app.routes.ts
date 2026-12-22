@@ -21,6 +21,12 @@ export const routes: Routes = [
           import('./features/library/pages/explore/explore').then((m) => m.Explore),
       },
       {
+        path: 'activity',
+        title: 'Atividade · Acervo',
+        loadComponent: () =>
+          import('./features/library/pages/activity/activity').then((m) => m.Activity),
+      },
+      {
         path: 'collisions',
         title: 'Colisões · Acervo',
         loadComponent: () =>

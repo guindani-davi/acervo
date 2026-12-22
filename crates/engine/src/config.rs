@@ -22,6 +22,9 @@ pub struct AppConfig {
     /// Minutos entre uma sincronização e outra (`None` = padrão).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_interval_minutes: Option<u32>,
+    /// Onde fica a pasta do Acervo no Windows (`None` = `%USERPROFILE%\Acervo`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_path: Option<PathBuf>,
     #[serde(default, rename = "account")]
     pub accounts: Vec<AccountRecord>,
 }
@@ -141,6 +144,7 @@ mod tests {
         let config = AppConfig {
             client_id: None,
             sync_interval_minutes: Some(10),
+            mount_path: None,
             accounts: vec![AccountRecord {
                 id: "u1".into(),
                 email: "a@outlook.com".into(),

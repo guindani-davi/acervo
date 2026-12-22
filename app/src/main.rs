@@ -43,12 +43,16 @@ fn main() {
             commands::library::sync_now,
             commands::library::get_settings,
             commands::library::save_settings,
+            commands::mount::mount_status,
+            commands::mount::activity_snapshot,
+            commands::mount::open_mount_folder,
         ])
         .setup(move |app| {
             let observer = Arc::new(events::TauriObserver(app.handle().clone()));
             let engine = Engine::for_system(&paths, observer)?;
             // Sincroniza ao abrir e depois a cada intervalo, enquanto o app estiver na bandeja.
             tauri::async_runtime::spawn(engine.sync.clone().run());
+            start_mount(&engine);
             app.manage(engine);
             tray::create(app.handle())?;
             if !start_minimized {
@@ -59,15 +63,29 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("erro ao iniciar o Acervo");
 
-    app.run(|_app, event| {
+    app.run(|app, event| match event {
         // Fechar a janela não encerra o app: o núcleo continua na bandeja. Só "Sair" encerra.
-        if let RunEvent::ExitRequested {
+        RunEvent::ExitRequested {
             api, code: None, ..
-        } = event
-        {
-            api.prevent_exit();
+        } => api.prevent_exit(),
+        RunEvent::Exit => {
+            if let Some(engine) = app.try_state::<Engine>() {
+                engine.stop_mount();
+            }
         }
+        _ => {}
     });
+}
+
+/// Conecta a pasta do Acervo no Explorer, fora da thread principal (o registro pode demorar).
+fn start_mount(engine: &Engine) {
+    let engine = engine.clone();
+    let runtime = tauri::async_runtime::handle().inner().clone();
+    // O ícone da pasta no Explorer é o do próprio executável.
+    let icon = std::env::current_exe()
+        .map(|exe| format!("{},0", exe.display()))
+        .unwrap_or_default();
+    std::thread::spawn(move || engine.start_mount(runtime, icon));
 }
 
 /// Os serviços do núcleo registrados no estado do Tauri.

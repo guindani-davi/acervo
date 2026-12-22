@@ -1,0 +1,580 @@
+//! O [`mount::Backend`] do Acervo: as pastas vêm do índice e o conteúdo vem do OneDrive, só no
+//! trecho que o programa lê.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use graph::GraphError;
+use mount::{Backend, BackendError, Entry, ReadRequest};
+use tokio::runtime::Handle;
+use url::Url;
+
+use crate::accounts::AccountService;
+use crate::activity::{ActivityLog, NewTransfer};
+use crate::config::ConfigStore;
+use crate::error::EngineError;
+use crate::index::{Index, key};
+
+/// Quanto tempo um link de download é reaproveitado (a Microsoft dá cerca de uma hora).
+const LINK_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Prefixo da identidade de arquivo guardada no placeholder (versão do formato).
+const FILE_BLOB: &[u8] = b"acervo-f1:";
+
+/// Identidade de um arquivo do OneDrive dentro do placeholder.
+pub fn encode_blob(account_id: &str, item_id: &str) -> Vec<u8> {
+    let mut blob = FILE_BLOB.to_vec();
+    blob.extend_from_slice(account_id.as_bytes());
+    blob.push(0);
+    blob.extend_from_slice(item_id.as_bytes());
+    blob
+}
+
+pub fn decode_blob(blob: &[u8]) -> Option<(String, String)> {
+    let rest = blob.strip_prefix(FILE_BLOB)?;
+    let split = rest.iter().position(|&byte| byte == 0)?;
+    let account = std::str::from_utf8(&rest[..split]).ok()?;
+    let item = std::str::from_utf8(&rest[split + 1..]).ok()?;
+    Some((account.to_owned(), item.to_owned()))
+}
+
+/// Recebe cada pedaço baixado e o total recebido até ali.
+type OnBytes<'a> = dyn FnMut(&[u8], u64) -> Result<(), BackendError> + 'a;
+
+struct Link {
+    url: Url,
+    size: u64,
+    fetched: Instant,
+}
+
+pub struct LibraryBackend {
+    index: Arc<Index>,
+    config: Arc<ConfigStore>,
+    accounts: Arc<AccountService>,
+    activity: Arc<ActivityLog>,
+    runtime: Handle,
+    links: Mutex<HashMap<(String, String), Link>>,
+}
+
+impl LibraryBackend {
+    pub fn new(
+        index: Arc<Index>,
+        config: Arc<ConfigStore>,
+        accounts: Arc<AccountService>,
+        activity: Arc<ActivityLog>,
+        runtime: Handle,
+    ) -> Self {
+        Self {
+            index,
+            config,
+            accounts,
+            activity,
+            runtime,
+            links: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn link(
+        &self,
+        account: &str,
+        item: &str,
+        fresh: bool,
+    ) -> Result<(Url, u64), BackendError> {
+        let cache_key = (account.to_owned(), item.to_owned());
+        if !fresh {
+            let links = self.links.lock().expect("lock");
+            if let Some(link) = links
+                .get(&cache_key)
+                .filter(|link| link.fetched.elapsed() < LINK_TTL)
+            {
+                return Ok((link.url.clone(), link.size));
+            }
+        }
+        let token = self
+            .accounts
+            .access_token(account)
+            .await
+            .map_err(engine_error)?;
+        let (url, size) = self
+            .accounts
+            .graph()
+            .download_url(&token, item)
+            .await
+            .map_err(graph_error)?;
+        self.links.lock().expect("lock").insert(
+            cache_key,
+            Link {
+                url: url.clone(),
+                size,
+                fetched: Instant::now(),
+            },
+        );
+        Ok((url, size))
+    }
+
+    async fn download(
+        &self,
+        account: &str,
+        item: &str,
+        request: &ReadRequest,
+        on_bytes: &mut OnBytes<'_>,
+    ) -> Result<(), BackendError> {
+        let expected = request.range.end - request.range.start;
+        if expected == 0 {
+            return Ok(());
+        }
+        for attempt in 0..2 {
+            let (url, size) = self.link(account, item, attempt > 0).await?;
+            if size != request.file_size {
+                // O arquivo mudou desde que o placeholder foi criado.
+                return Err(BackendError::Changed);
+            }
+            let mut response = match self
+                .accounts
+                .graph()
+                .download_range(&url, request.range.clone())
+                .await
+            {
+                Ok(response) => response,
+                Err(GraphError::DownloadExpired) if attempt == 0 => continue,
+                Err(error) => return Err(graph_error(error)),
+            };
+            let mut received = 0u64;
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|error| BackendError::Network(error.to_string()))?
+            {
+                let take = chunk.len().min((expected - received) as usize);
+                received += take as u64;
+                on_bytes(&chunk[..take], received)?;
+                if received == expected {
+                    break;
+                }
+            }
+            if received < expected {
+                return Err(BackendError::Network(
+                    "a conexão caiu no meio do download".into(),
+                ));
+            }
+            return Ok(());
+        }
+        Err(BackendError::Network(
+            "o link de download venceu duas vezes".into(),
+        ))
+    }
+}
+
+impl Backend for LibraryBackend {
+    fn list(&self, dir: &str) -> Result<Vec<Entry>, BackendError> {
+        let known: Vec<String> = self
+            .config
+            .get()
+            .accounts
+            .into_iter()
+            .map(|record| record.id)
+            .collect();
+        // O Windows só pede o conteúdo de cada pasta uma vez. Enquanto a primeira sincronização de
+        // uma conta não termina, a listagem falha (o Explorer mostra erro e tenta de novo depois)
+        // em vez de deixar a pasta marcada como vazia.
+        for account in &known {
+            let state = self
+                .index
+                .sync_state(account)
+                .map_err(|error| BackendError::Other(error.to_string()))?;
+            if state.is_some_and(|state| state.last_sync_at.is_none()) {
+                return Err(BackendError::Network(
+                    "o índice ainda está sendo montado; tente de novo em alguns minutos".into(),
+                ));
+            }
+        }
+        let rows = self
+            .index
+            .children(dir)
+            .map_err(|error| BackendError::Other(error.to_string()))?;
+        let mut rows: Vec<_> = rows
+            .into_iter()
+            .filter_map(|row| Some((known.iter().position(|id| *id == row.account_id)?, row)))
+            .collect();
+        // Na ordem das contas: num nome repetido entre contas, vale o da primeira.
+        rows.sort_by_key(|(order, _)| *order);
+
+        let mut seen = std::collections::HashSet::new();
+        let mut entries = Vec::new();
+        for (_, row) in rows {
+            if !seen.insert(key(&row.name)) {
+                if !row.is_folder {
+                    tracing::warn!(caminho = %row.path, conta = %row.account_id, "arquivo repetido entre contas; fica o da primeira conta");
+                }
+                continue;
+            }
+            entries.push(Entry {
+                is_folder: row.is_folder,
+                size: if row.is_folder { 0 } else { row.size },
+                modified_unix: row.modified_at.as_deref().and_then(parse_rfc3339),
+                blob: if row.is_folder {
+                    Vec::new()
+                } else {
+                    encode_blob(&row.account_id, &row.id)
+                },
+                name: row.name,
+            });
+        }
+        Ok(entries)
+    }
+
+    fn read(
+        &self,
+        request: &ReadRequest,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
+        let (account, item) = decode_blob(&request.blob).ok_or(BackendError::NotFound)?;
+        let id = self.activity.start(NewTransfer {
+            path: &request.path,
+            account_id: &account,
+            process: request.process.as_deref(),
+            range: request.range.clone(),
+            file_size: request.file_size,
+        });
+        let activity = self.activity.clone();
+        let result = self.runtime.block_on(self.download(
+            &account,
+            &item,
+            request,
+            &mut |data, received| {
+                write(data)?;
+                activity.progress(id, received);
+                Ok(())
+            },
+        ));
+        self.activity
+            .finish(id, result.as_ref().err().map(ToString::to_string));
+        result
+    }
+}
+
+fn engine_error(error: EngineError) -> BackendError {
+    match error {
+        EngineError::NeedsLogin => BackendError::NeedsLogin,
+        EngineError::Graph(error) => graph_error(error),
+        other => BackendError::Other(other.to_string()),
+    }
+}
+
+fn graph_error(error: GraphError) -> BackendError {
+    match error {
+        GraphError::NotFound(_) => BackendError::NotFound,
+        GraphError::Network(error) => BackendError::Network(error.to_string()),
+        GraphError::ReauthenticationRequired(_) => BackendError::NeedsLogin,
+        other => BackendError::Other(other.to_string()),
+    }
+}
+
+/// `2026-11-20T18:30:00Z` (ou com frações de segundo) → segundos desde 1970.
+pub fn parse_rfc3339(text: &str) -> Option<i64> {
+    let text = text.strip_suffix('Z')?;
+    let (date, time) = text.split_once('T')?;
+    let mut date = date.split('-').map(|part| part.parse::<i64>());
+    let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
+    let time = time.split('.').next()?;
+    let mut time = time.split(':').map(|part| part.parse::<i64>());
+    let (hour, minute, second) = (time.next()?.ok()?, time.next()?.ok()?, time.next()?.ok()?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Dias desde 1970 (algoritmo de Howard Hinnant).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AccountRecord, ConfigFile};
+    use crate::index::DeltaScope;
+    use crate::sync::NoObserver;
+    use crate::tokens::{MemoryTokenStore, TokenStore};
+    use graph::{AuthConfig, DriveItem, GraphClient, OAuthClient};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn blob_round_trip() {
+        let blob = encode_blob("conta1", "ABC!123");
+        assert_eq!(
+            decode_blob(&blob),
+            Some(("conta1".into(), "ABC!123".into()))
+        );
+        assert_eq!(decode_blob(b"outra coisa"), None);
+    }
+
+    #[test]
+    fn parses_graph_dates() {
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339("2026-11-20T18:30:00Z"), Some(1_795_199_400));
+        assert_eq!(
+            parse_rfc3339("2024-02-29T12:00:00.123Z"),
+            Some(1_709_208_000)
+        );
+        assert_eq!(parse_rfc3339("2024-02-29"), None);
+    }
+
+    struct Harness {
+        server: MockServer,
+        backend: Arc<LibraryBackend>,
+        activity: Arc<ActivityLog>,
+        _dir: tempfile::TempDir,
+    }
+
+    fn item(id: &str, parent: &str, name: &str, folder: bool, size: u64) -> DriveItem {
+        let mut value = serde_json::json!({
+            "id": id, "name": name, "size": size, "parentReference": { "id": parent },
+            "lastModifiedDateTime": "2026-11-20T18:30:00Z"
+        });
+        value[if folder { "folder" } else { "file" }] = serde_json::json!({});
+        serde_json::from_value(value).unwrap()
+    }
+
+    async fn harness() -> Harness {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            Arc::new(ConfigStore::load(ConfigFile::new(dir.path().join("c.toml"))).unwrap());
+        config
+            .update(|config| {
+                for id in ["A", "B"] {
+                    config.accounts.push(AccountRecord {
+                        id: id.into(),
+                        email: format!("{id}@x"),
+                        display_name: None,
+                        base_folder: "Acervo".into(),
+                    });
+                }
+                Ok(())
+            })
+            .unwrap();
+        let tokens = Arc::new(MemoryTokenStore::default());
+        tokens.save("A", "rt").unwrap();
+        tokens.save("B", "rt").unwrap();
+        let mut auth = AuthConfig::new("client");
+        auth.authority = Url::parse(&format!("{}/consumers/oauth2/v2.0/", server.uri())).unwrap();
+        let http = reqwest::Client::new();
+        let accounts = Arc::new(
+            AccountService::new(
+                OAuthClient::new(http.clone(), auth),
+                GraphClient::with_base_url(
+                    http,
+                    Url::parse(&format!("{}/v1.0/", server.uri())).unwrap(),
+                ),
+                config.clone(),
+                tokens,
+            )
+            .unwrap(),
+        );
+        Mock::given(method("POST"))
+            .and(path("/consumers/oauth2/v2.0/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "at", "refresh_token": "rt", "expires_in": 3600
+            })))
+            .mount(&server)
+            .await;
+
+        let index = Arc::new(Index::open_in_memory().unwrap());
+        index.reset_account("A", "a0", DeltaScope::Folder).unwrap();
+        index.reset_account("B", "b0", DeltaScope::Folder).unwrap();
+        index
+            .apply(
+                "A",
+                &[
+                    item("a1", "a0", "jogos", true, 0),
+                    item("a2", "a1", "Zelda.7z", false, 10),
+                ],
+            )
+            .unwrap();
+        index
+            .apply(
+                "B",
+                &[
+                    item("b1", "b0", "Jogos", true, 0),
+                    item("b2", "b1", "zelda.7z", false, 99),
+                    item("b3", "b1", "Metroid.7z", false, 20),
+                ],
+            )
+            .unwrap();
+        index.rebuild_paths("A", "a0").unwrap();
+        index.rebuild_paths("B", "b0").unwrap();
+        index.save_completed("A", "d", 1).unwrap();
+        index.save_completed("B", "d", 1).unwrap();
+
+        let activity = Arc::new(ActivityLog::new(Arc::new(NoObserver)));
+        let backend = Arc::new(LibraryBackend::new(
+            index,
+            config,
+            accounts,
+            activity.clone(),
+            Handle::current(),
+        ));
+        Harness {
+            server,
+            backend,
+            activity,
+            _dir: dir,
+        }
+    }
+
+    impl Harness {
+        async fn mock_link(&self, item: &str, size: u64, link: &str) {
+            Mock::given(method("GET"))
+                .and(path(format!("/v1.0/me/drive/items/{item}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": item, "size": size,
+                    "@microsoft.graph.downloadUrl": format!("{}{link}", self.server.uri())
+                })))
+                .mount(&self.server)
+                .await;
+        }
+
+        async fn read(&self, request: ReadRequest) -> (Result<(), BackendError>, Vec<u8>) {
+            let backend = self.backend.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut data = Vec::new();
+                let result = backend.read(&request, &mut |chunk| {
+                    data.extend_from_slice(chunk);
+                    Ok(())
+                });
+                (result, data)
+            })
+            .await
+            .unwrap()
+        }
+    }
+
+    fn request(blob: Vec<u8>, size: u64, range: std::ops::Range<u64>) -> ReadRequest {
+        ReadRequest {
+            blob,
+            path: "jogos/Metroid.7z".into(),
+            file_size: size,
+            required: range.clone(),
+            range,
+            process: Some("retroarch.exe".into()),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lists_merged_folder_with_first_account_winning() {
+        let h = harness().await;
+        let backend = h.backend.clone();
+        let root = tokio::task::spawn_blocking(move || backend.list(""))
+            .await
+            .unwrap()
+            .unwrap();
+        let backend = h.backend.clone();
+        let games = tokio::task::spawn_blocking(move || backend.list("jogos"))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(root.len(), 1);
+        assert!(root[0].is_folder && root[0].blob.is_empty());
+        let names: Vec<_> = games
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.size))
+            .collect();
+        assert_eq!(names, [("Zelda.7z", 10), ("Metroid.7z", 20)]);
+        assert_eq!(decode_blob(&games[1].blob), Some(("B".into(), "b3".into())));
+        assert_eq!(games[0].modified_unix, Some(1_795_199_400));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn listing_waits_for_the_first_sync() {
+        let h = harness().await;
+        h.backend
+            .index
+            .reset_account("B", "b0", DeltaScope::Folder)
+            .unwrap();
+        let backend = h.backend.clone();
+        let result = tokio::task::spawn_blocking(move || backend.list(""))
+            .await
+            .unwrap();
+
+        assert!(matches!(result, Err(BackendError::Network(_))));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reads_only_the_requested_range_and_records_activity() {
+        let h = harness().await;
+        h.mock_link("b3", 20, "/dl/b3").await;
+        Mock::given(method("GET"))
+            .and(path("/dl/b3"))
+            .and(header("range", "bytes=4-11"))
+            .respond_with(ResponseTemplate::new(206).set_body_bytes(b"45678901".to_vec()))
+            .expect(1)
+            .mount(&h.server)
+            .await;
+
+        let (result, data) = h.read(request(encode_blob("B", "b3"), 20, 4..12)).await;
+
+        result.unwrap();
+        assert_eq!(data, b"45678901");
+        let (active, recent, processes, total) = h.activity.snapshot();
+        assert!(active.is_empty());
+        assert_eq!(recent[0].bytes_done, 8);
+        assert_eq!(processes[0].name, "retroarch.exe");
+        assert_eq!(total, 8);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn expired_link_is_fetched_again() {
+        let h = harness().await;
+        // Primeiro link vence; o segundo pedido de link devolve outro, que funciona.
+        Mock::given(method("GET"))
+            .and(path("/v1.0/me/drive/items/b3"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "b3", "size": 20, "@microsoft.graph.downloadUrl": format!("{}/dl/old", h.server.uri())
+            })))
+            .up_to_n_times(1)
+            .mount(&h.server)
+            .await;
+        h.mock_link("b3", 20, "/dl/new").await;
+        Mock::given(method("GET"))
+            .and(path("/dl/old"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&h.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/dl/new"))
+            .respond_with(ResponseTemplate::new(206).set_body_bytes(b"0123".to_vec()))
+            .mount(&h.server)
+            .await;
+
+        let (result, data) = h.read(request(encode_blob("B", "b3"), 20, 0..4)).await;
+
+        result.unwrap();
+        assert_eq!(data, b"0123");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changed_size_and_short_body_are_errors() {
+        let h = harness().await;
+        h.mock_link("b3", 25, "/dl/b3").await;
+        let (result, _) = h.read(request(encode_blob("B", "b3"), 20, 0..4)).await;
+        assert!(matches!(result, Err(BackendError::Changed)));
+
+        h.mock_link("a2", 10, "/dl/a2").await;
+        Mock::given(method("GET"))
+            .and(path("/dl/a2"))
+            .respond_with(ResponseTemplate::new(206).set_body_bytes(b"01".to_vec()))
+            .mount(&h.server)
+            .await;
+        let (result, _) = h.read(request(encode_blob("A", "a2"), 10, 0..4)).await;
+        assert!(matches!(result, Err(BackendError::Network(_))));
+        assert!(h.activity.snapshot().1[0].error.is_some());
+    }
+}

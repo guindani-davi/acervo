@@ -1,8 +1,11 @@
 import { delay, type Observable, of, Subject, throwError } from 'rxjs';
+import type { ActivitySnapshot } from '../core/ipc/bindings/ActivitySnapshot';
 import type { AccountRef } from '../core/ipc/bindings/AccountRef';
 import type { CollisionReport } from '../core/ipc/bindings/CollisionReport';
 import type { LibraryEntry } from '../core/ipc/bindings/LibraryEntry';
 import type { LibraryListing } from '../core/ipc/bindings/LibraryListing';
+import type { MountStatus } from '../core/ipc/bindings/MountStatus';
+import type { Transfer } from '../core/ipc/bindings/Transfer';
 import type { LibraryOverview } from '../core/ipc/bindings/LibraryOverview';
 import type { SearchResults } from '../core/ipc/bindings/SearchResults';
 import type { Settings } from '../core/ipc/bindings/Settings';
@@ -81,6 +84,91 @@ export function sampleStatuses(now = Date.now()): SyncStatus[] {
   ];
 }
 
+/** Downloads de exemplo: o RetroArch lendo uma ROM e o Eden lendo só o começo dos jogos. */
+export function sampleActivity(now = Date.now()): ActivitySnapshot {
+  const transfer = (
+    id: number,
+    path: string,
+    process: string | null,
+    range: [number, number],
+    fileSize: number,
+    done: number,
+    finishedAgo: number | null,
+    error: string | null = null,
+  ): Transfer => ({
+    id,
+    path,
+    accountId: 'a1',
+    process,
+    start: range[0],
+    end: range[1],
+    fileSize,
+    bytesDone: done,
+    startedAt: now - (finishedAgo ?? 0) - 4_000,
+    finishedAt: finishedAgo === null ? null : now - finishedAgo,
+    error,
+  });
+  return {
+    active: [
+      transfer(
+        9,
+        'jogos/ps2/God of War (USA).7z',
+        'retroarch.exe',
+        [0, 3.9 * GB],
+        3.9 * GB,
+        1.2 * GB,
+        null,
+      ),
+    ],
+    recent: [
+      transfer(
+        8,
+        'jogos/switch/Pokémon Legends Arceus.nsp',
+        'eden.exe',
+        [0, 4 * MB],
+        6.2 * GB,
+        4 * MB,
+        40_000,
+      ),
+      transfer(
+        7,
+        'jogos/switch/Pokémon Legends Arceus.nsp',
+        'eden.exe',
+        [6.2 * GB - 4 * MB, 6.2 * GB],
+        6.2 * GB,
+        4 * MB,
+        41_000,
+      ),
+      transfer(
+        6,
+        'filmes/Cidade de Deus (2002).mkv',
+        'explorer.exe',
+        [0, 4 * MB],
+        6.8 * GB,
+        4 * MB,
+        120_000,
+      ),
+      transfer(
+        5,
+        'jogos/snes/Chrono Trigger (USA).7z',
+        'retroarch.exe',
+        [0, 2.4 * MB],
+        2.4 * MB,
+        0,
+        300_000,
+        'sem conexão: tempo esgotado',
+      ),
+    ],
+    processes: [
+      { name: 'retroarch.exe', bytes: 1.2 * GB, reads: 2, files: 2 },
+      { name: 'eden.exe', bytes: 8 * MB, reads: 2, files: 1 },
+      { name: 'explorer.exe', bytes: 4 * MB, reads: 1, files: 1 },
+    ],
+    totalBytes: 1.2 * GB + 12 * MB,
+    accounts: SAMPLE_ACCOUNT_REFS,
+  };
+}
+
 const fold = (text: string): string => text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
 
 const parentOf = (path: string): string => path.split('/').slice(0, -1).join('/');
@@ -104,6 +192,11 @@ export class LibraryFakeApi extends ILibraryApi {
   public statuses: SyncStatus[];
   public settingsValue: Settings = { syncIntervalMinutes: 5 };
   public syncRequests = 0;
+  public mount: MountStatus = { kind: 'active', path: 'C:\\Users\\davi\\Acervo' };
+  public activitySnapshot: ActivitySnapshot = sampleActivity();
+  public folderOpens = 0;
+  public readonly mountEvents = new Subject<MountStatus>();
+  public readonly activityEvents = new Subject<void>();
   public readonly statusEvents = new Subject<SyncStatus>();
   public readonly libraryEvents = new Subject<void>();
 
@@ -195,6 +288,27 @@ export class LibraryFakeApi extends ILibraryApi {
 
   public override libraryChanges(): Observable<void> {
     return this.libraryEvents;
+  }
+
+  public override mountStatus(): Observable<MountStatus> {
+    return this.reply(this.mount);
+  }
+
+  public override mountChanges(): Observable<MountStatus> {
+    return this.mountEvents;
+  }
+
+  public override openMountFolder(): Observable<void> {
+    this.folderOpens += 1;
+    return this.reply(undefined);
+  }
+
+  public override activity(): Observable<ActivitySnapshot> {
+    return this.reply(this.activitySnapshot);
+  }
+
+  public override activityChanges(): Observable<void> {
+    return this.activityEvents;
   }
 
   /** Arquivos e as pastas implícitas no caminho de cada um. */
