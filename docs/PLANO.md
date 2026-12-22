@@ -8,9 +8,9 @@ dispositivo" ou "liberar espaço".
 ## 1. O problema
 
 - São 4 contas pessoais do OneDrive, todas com a mesma estrutura:
-  `Davi/jogos`, `Davi/livros`, `Davi/filmes`, `Davi/séries`, `Davi/músicas`, ...
+  `Acervo/jogos`, `Acervo/livros`, `Acervo/filmes`, `Acervo/séries`, `Acervo/músicas`, ...
 - As contas são **complementares**: nenhum arquivo aparece em mais de uma.
-- Escala: 3 contas de 1 TB cheias e uma 4ª com ~950 GB em `Davi/`. Essa 4ª
+- Escala: 3 contas de 1 TB cheias e uma 4ª com ~950 GB em `Acervo/`. Essa 4ª
   conta também tem outras pastas na raiz (ex.: `Josiane/`), que **não** entram no
   acervo. São ~4 TB e centenas de milhares de arquivos (ROMs até PS3+).
 - **Nada cabe localmente:** tudo fica na nuvem e é baixado sob demanda.
@@ -20,9 +20,9 @@ dispositivo" ou "liberar espaço".
   - **Servidor Ubuntu (notebook):** Jellyfin (filmes/séries), um servidor de
     música, todos servindo a TV e outros aparelhos.
 
-Objetivo: uma pasta como `C:\Users\Davi\Acervo\` que é a **união das pastas
-`Davi/` de todas as contas**. Nela, `Acervo\jogos\` soma os `Davi/jogos` de
-todas as contas, `Acervo\filmes\` soma os `Davi/filmes`, e assim por diante.
+Objetivo: uma pasta como `%USERPROFILE%\Acervo\` que é a **união das pastas
+`Acervo/` de todas as contas**. Nela, `Acervo\jogos\` soma os `Acervo/jogos` de
+todas as contas, `Acervo\filmes\` soma os `Acervo/filmes`, e assim por diante.
 
 ## 2. Peças necessárias
 
@@ -85,7 +85,7 @@ Pontos de atenção:
 
 É a mesma API que o OneDrive oficial usa para o *Files On-Demand*:
 
-- Registra-se uma **sync root** (ex.: `C:\Users\Davi\Acervo`). Ela aparece no
+- Registra-se uma **sync root** (ex.: `%USERPROFILE%\Acervo`). Ela aparece no
   painel do Explorer com ícone próprio.
 - Cria-se um **placeholder** para cada arquivo: o arquivo aparece com nome,
   tamanho e data, mas ocupa 0 bytes.
@@ -104,15 +104,15 @@ cfapi é nativa e entrega exatamente a experiência que você descreveu.
 
 ## 3. O modelo de união
 
-A **raiz** da pasta local é a união das pastas `Davi/` de cada conta. A
+A **raiz** da pasta local é a união das pastas `Acervo/` de cada conta. A
 pasta-base é configurável por conta, e o que fica fora dela (ex.: `Josiane/`) é
 ignorado. Cada arquivo local aponta para `(conta, itemId)`.
 
 ```
-Conta A: Davi/jogos/snes/a.sfc          ┐
-Conta B: Davi/jogos/snes/b.sfc          ├─►  Acervo\jogos\snes\{a,b}.sfc
-Conta B: Davi/filmes/X (2001)/X.mkv     ├─►  Acervo\filmes\X (2001)\X.mkv
-Conta D: Davi/jogos/gba/x.gba           ┘    Acervo\jogos\gba\x.gba
+Conta A: Acervo/jogos/snes/a.sfc          ┐
+Conta B: Acervo/jogos/snes/b.sfc          ├─►  Acervo\jogos\snes\{a,b}.sfc
+Conta B: Acervo/filmes/X (2001)/X.mkv     ├─►  Acervo\filmes\X (2001)\X.mkv
+Conta D: Acervo/jogos/gba/x.gba           ┘    Acervo\jogos\gba\x.gba
 Conta D: Josiane/...                     ✗   (fora da pasta-base, ignorado)
 ```
 
@@ -166,30 +166,65 @@ Interface: começar com **CLI + ícone na bandeja** (`acervo login`,
 `acervo status`, `acervo pin jogos/snes`). Uma janela de configurações
 (egui ou Tauri) só se fizer falta.
 
-## 5. RetroArch
+## 5. Leitura sob demanda, cache e emuladores
 
-Tudo fica na nuvem, então manter `jogos\` local está descartado.
+### 5.1 Hidratação parcial (requisito de projeto)
 
-O **"Escanear diretório"** calcula o CRC de cada arquivo, o que baixaria a
-biblioteca inteira (terabytes). Esse modo **não pode ser usado** na pasta do
-Acervo. Mesmo assim, o app deve se proteger: limite de cache com remoção
-automática dos arquivos menos usados, para que um scan acidental não encha o
-disco.
+Quando um programa lê um trecho de um placeholder, o Windows informa ao app
+**qual intervalo de bytes** foi pedido. O Acervo baixa **só esse intervalo**,
+com algum read-ahead, usando `Range` no Graph, e o arquivo fica *parcialmente*
+hidratado. Isso é essencial porque muitos programas só leem o cabeçalho:
 
-Opções:
+- o Eden lê os metadados de cada jogo de Switch (título, ícone) para montar a
+  lista;
+- o Jellyfin/ffprobe lê cabeçalhos de vídeo;
+- arquivos `.7z`/`.zip` guardam o índice do conteúdo num trecho pequeno.
 
-- **B. Escaneamento manual** do RetroArch (casa pelo nome do arquivo e não lê
-  o conteúdo). Funciona já na fase 2. Os nomes precisam seguir o padrão
-  No-Intro/Redump para casar com as thumbnails.
-- **C. Playlists geradas pelo Acervo:** `acervo retroarch playlists` cruza os
-  metadados do índice (nome, tamanho e, se o Graph fornecer em contas pessoais,
-  o `crc32Hash`) com os DATs da libretro e escreve os `.lpl`. É o equivalente
-  ao "scan por CRC" sem baixar nada. A viabilidade depende do teste de hashes
-  na fase 1.
+Com hidratação parcial, montar listas custa megabytes e não terabytes. Quanto
+cada programa lê de fato será medido na fase 2.
 
-Ao **abrir** um jogo, o Windows hidrata o arquivo sob demanda. Para jogos
-grandes (PS2/PS3), a primeira abertura demora o tempo do download, e "Sempre
-manter neste dispositivo" serve para os que você joga com frequência.
+### 5.2 Cache local
+
+- Limite padrão: **50 GB**, configurável no arquivo de configuração
+  (`%APPDATA%\Acervo\config.toml`) e por comando:
+  `acervo config set cache.max 80GB`. Vale na hora, sem reiniciar.
+- Ao passar do limite, os arquivos menos usados recentemente voltam a ser
+  placeholders. Arquivos fixados ("Sempre manter neste dispositivo") não entram
+  na conta de remoção.
+- Isso também protege contra um scan acidental que tente ler tudo.
+
+### 5.3 Como o RetroArch monta a biblioteca
+
+A biblioteca do RetroArch são **playlists**: arquivos `.lpl` (JSON) com uma
+entrada por jogo (caminho do arquivo, nome exibido, core e, opcionalmente,
+CRC). "Escanear" é só uma forma de gerar esses `.lpl`:
+
+| Modo | Como funciona | Com arquivos na nuvem |
+|---|---|---|
+| **Escanear diretório** | abre cada arquivo, calcula o CRC do conteúdo (ou lê o serial do disco) e procura no banco da libretro | lê os arquivos (a ROM dentro do `.7z`, a ISO inteira). **Custo potencialmente enorme. Não usar na pasta do Acervo** sem medir antes. |
+| **Escaneamento manual** | lista os arquivos da pasta pela extensão e usa o nome do arquivo como nome do jogo | só lista a pasta, que vem do índice. **Não baixa nada.** Desligar a opção *"Procurar dentro de arquivos compactados"*. |
+
+O nome do arquivo só importa para as **capas/thumbnails**: o RetroArch as
+busca pelo nome exibido. Os nomes do Vimm's Lair, como
+`Pokemon X (USA) (En,Fr,Es) (Rev 1).7z`, são praticamente o padrão
+No-Intro/Redump que o servidor de thumbnails usa, então a maioria deve casar.
+O jogo roda de qualquer jeito, independente do nome.
+
+**Decisão:** usar escaneamento manual. A ideia de o Acervo gerar playlists a
+partir dos metadados da nuvem (CRC do OneDrive) foi **descartada**: como as
+ROMs são `.7z`, o CRC que o OneDrive conhece é o do arquivo compactado, não o
+da ROM, e não casa com o banco da libretro. Sobraria só o nome, que é o que o
+escaneamento manual já usa.
+
+Observação a verificar na fase 2: para cores que não abrem `.7z` direto (ex.:
+PS2), o RetroArch extrai o jogo para uma pasta temporária antes de rodar. O
+primeiro uso de um jogo grande custa o download mais a extração.
+
+### 5.4 Outros emuladores (Eden/Switch)
+
+Ficam fora do RetroArch e têm o próprio "diretório de jogos", que lê o
+cabeçalho de cada arquivo. Com hidratação parcial (§5.1) isso deve ser barato.
+Será medido na fase 2.
 
 ## 6. Servidor Ubuntu (Jellyfin, música)
 
@@ -202,7 +237,7 @@ importa um diretório montado que o Jellyfin consiga ler, e o rclone já faz iss
 bem no Linux:
 
 - 4 remotes `onedrive` (um por conta);
-- 1 remote **`union`** com `upstreams = od1:Davi od2:Davi od3:Davi od4:Davi`,
+- 1 remote **`union`** com `upstreams = od1:Acervo od2:Acervo od3:Acervo od4:Acervo`,
   que é exatamente o modelo da §3;
 - `rclone mount acervo: /mnt/acervo --read-only --vfs-cache-mode full
   --vfs-cache-max-size <N>G --dir-cache-time 1h ...` como serviço systemd;
@@ -244,12 +279,12 @@ ligado, faz o download passar por ele e perde a integração com o Explorer.
 
 | Fase | Entrega | Testável onde |
 |---|---|---|
-| **0. Spike de auth** | registro no Entra; `acervo login` para as 4 contas; listar `Davi/` de cada uma | Linux/Windows |
-| **1. Índice** | delta de todas as contas para o SQLite, só dentro de `Davi/`; árvore unificada; `acervo ls jogos/snes`; relatório de colisões; **verificar quais hashes vêm** | Linux/Windows |
-| **2. Montagem só leitura (MVP)** | sync root, placeholders populados sob demanda e hidratação. **Aqui o RetroArch já funciona** (escaneamento manual). | Windows |
-| **3. Cache e pin** | limite de cache com remoção dos menos usados, pin/unpin, status no Explorer, delta aplicado nos placeholders | Windows |
+| **0. Spike de auth** | registro no Entra; `acervo login` para as 4 contas; listar `Acervo/` de cada uma | Linux/Windows |
+| **1. Índice** | delta de todas as contas para o SQLite, só dentro de `Acervo/`; árvore unificada; `acervo ls jogos/snes`; relatório de colisões; **verificar quais hashes vêm** | Linux/Windows |
+| **2. Montagem só leitura (MVP)** | sync root, placeholders populados sob demanda e **hidratação parcial por intervalo**. **Aqui o RetroArch já funciona** (escaneamento manual). Medir quanto RetroArch/Eden leem. | Windows |
+| **3. Cache e pin** | limite de cache configurável (50 GB padrão) com remoção dos menos usados, pin/unpin, status no Explorer, delta aplicado nos placeholders | Windows |
 | **4. Escrita** | criar/renomear/apagar local → nuvem, placement por espaço livre | Windows |
-| **5. Acabamento** | tray, iniciar com o Windows, gerador de playlists RetroArch | Windows |
+| **5. Acabamento** | tray, iniciar com o Windows | Windows |
 
 Em paralelo, e independente: montar o servidor com rclone (§6).
 
@@ -262,13 +297,13 @@ compila para `x86_64-pc-windows-*`.
 - Começa só leitura, e a escrita vem na fase 4.
 - As contas são complementares, sem duplicatas.
 - Tudo na nuvem, nada de manter `jogos\` local.
-- Raiz do Acervo = união de `Davi/` de todas as contas.
+- Raiz do Acervo = união das pastas `Acervo/` na raiz de cada conta.
+- Pasta local: `%USERPROFILE%\Acervo`.
+- Cache local: 50 GB, configurável e fácil de mudar.
+- RetroArch: escaneamento manual. O app não gera playlists.
 - App próprio só para Windows. O servidor Linux usa rclone, e o núcleo fica
   portável.
 
 ## 9. Perguntas em aberto
 
-1. Ponto de montagem e nome no Windows: `C:\Users\<você>\Acervo`?
-2. Qual o tamanho do limite de cache local (ex.: 50 GB)?
-3. Os nomes das ROMs seguem o padrão No-Intro/Redump? Isso influencia a
-   escolha entre escaneamento manual e playlists geradas.
+Nenhuma bloqueante. Próximo passo: client ID do registro no Entra → fase 0.
