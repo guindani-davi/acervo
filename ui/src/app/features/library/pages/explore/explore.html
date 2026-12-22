@@ -1,0 +1,157 @@
+<div class="flex flex-wrap items-end justify-between gap-4">
+  <h1 class="text-2xl font-medium">Explorar</h1>
+  <label class="input input-sm w-full sm:w-80">
+    <svg lucideSearch class="text-muted"></svg>
+    <input
+      type="text"
+      role="searchbox"
+      placeholder="Buscar no acervo"
+      aria-label="Buscar no acervo"
+      [value]="draft()"
+      (input)="draft.set($any($event.target).value)"
+      (keydown.escape)="clearSearch()"
+    />
+    @if (draft()) {
+      <button
+        type="button"
+        class="btn btn-ghost btn-xs btn-square"
+        aria-label="Limpar a busca"
+        (click)="clearSearch()"
+      >
+        <svg lucideX></svg>
+      </button>
+    }
+  </label>
+</div>
+
+@if (store.isSearching()) {
+  <p class="text-secondary-ink mt-3 text-sm" aria-live="polite">
+    @if (store.hasValue()) {
+      {{ store.entries().length }}{{ store.truncated() ? '+' : '' }}
+      {{ store.entries().length === 1 ? 'resultado' : 'resultados' }} para “{{ store.query() }}”
+    } @else {
+      Buscando
+    }
+  </p>
+} @else {
+  <nav class="breadcrumbs mt-3 text-sm" aria-label="Caminho">
+    <ul>
+      <li>
+        @if (crumbs().length === 0) {
+          <span class="figure">Acervo</span>
+        } @else {
+          <a class="figure" [routerLink]="[]" [queryParams]="{}">Acervo</a>
+        }
+      </li>
+      @for (crumb of crumbs(); track crumb.path; let last = $last) {
+        <li>
+          @if (last) {
+            <span class="figure" aria-current="page">{{ crumb.label }}</span>
+          } @else {
+            <a class="figure" [routerLink]="[]" [queryParams]="{ path: crumb.path }">{{
+              crumb.label
+            }}</a>
+          }
+        </li>
+      }
+    </ul>
+  </nav>
+}
+
+@if (store.error(); as error) {
+  <div
+    class="alert alert-soft mt-6"
+    [class.alert-warning]="error.code === 'path_not_found'"
+    [class.alert-error]="error.code !== 'path_not_found'"
+    role="alert"
+  >
+    <div>
+      <p>{{ error.message }}</p>
+      @if (error.code === 'path_not_found') {
+        <a class="link mt-1 block text-sm" [routerLink]="[]" [queryParams]="{}"
+          >Voltar ao início do acervo</a
+        >
+      }
+    </div>
+  </div>
+} @else if (!store.hasValue()) {
+  <div class="mt-6 flex flex-col gap-2" aria-busy="true" aria-label="Carregando">
+    <div class="skeleton h-10"></div>
+    <div class="skeleton h-10"></div>
+    <div class="skeleton h-10"></div>
+  </div>
+} @else if (store.entries().length === 0) {
+  <p class="text-secondary-ink mt-6 text-sm">
+    @if (store.isSearching()) {
+      Nada encontrado
+    } @else if (crumbs().length === 0) {
+      O acervo está vazio. Se as contas acabaram de ser conectadas, espere a primeira sincronização.
+    } @else {
+      Pasta vazia
+    }
+  </p>
+} @else {
+  <div class="mt-6 overflow-x-auto rounded-box border border-base-300 bg-base-100">
+    <table class="table" [class.opacity-60]="store.isLoading()">
+      <thead>
+        <tr>
+          <th>Nome</th>
+          <th class="w-24">Contas</th>
+          <th class="text-right">Tamanho</th>
+          <th class="hidden md:table-cell">Alterado em</th>
+        </tr>
+      </thead>
+      <tbody>
+        @for (entry of store.entries(); track entry.path + entry.accounts[0]) {
+          <tr>
+            <td class="max-w-0 w-full">
+              @if (entry.isFolder) {
+                <a
+                  class="flex items-center gap-2 font-medium hover:underline"
+                  [routerLink]="[]"
+                  [queryParams]="{ path: entry.path, q: null }"
+                >
+                  <svg lucideFolder class="text-secondary-ink shrink-0"></svg>
+                  <span class="truncate">{{ entry.name }}</span>
+                </a>
+              } @else {
+                <span class="flex items-center gap-2">
+                  <svg lucideFile class="text-muted shrink-0"></svg>
+                  <span class="truncate" [title]="entry.name">{{ entry.name }}</span>
+                  @if (entry.collision) {
+                    <a
+                      routerLink="/collisions"
+                      class="badge badge-soft badge-warning badge-sm shrink-0"
+                    >
+                      Repetido
+                    </a>
+                  }
+                </span>
+              }
+              @if (store.isSearching() && parentOf(entry.path); as parent) {
+                <a
+                  class="figure text-muted mt-1 block truncate pl-[26px] text-xs hover:underline"
+                  [routerLink]="[]"
+                  [queryParams]="{ path: parent, q: null }"
+                  >{{ parent }}</a
+                >
+              }
+            </td>
+            <td>
+              <app-account-marks [accounts]="store.accounts()" [ids]="entry.accounts" />
+            </td>
+            <td class="figure whitespace-nowrap text-right">{{ entry.size | bytes }}</td>
+            <td class="text-muted hidden whitespace-nowrap md:table-cell">
+              {{ entry.modifiedAt | date: 'dd/MM/yyyy' }}
+            </td>
+          </tr>
+        }
+      </tbody>
+    </table>
+  </div>
+  @if (store.truncated()) {
+    <p class="text-secondary-ink mt-3 text-sm">
+      Mostrando os primeiros resultados. Refine a busca para ver o resto.
+    </p>
+  }
+}

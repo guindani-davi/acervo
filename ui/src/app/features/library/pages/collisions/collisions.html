@@ -1,0 +1,60 @@
+<h1 class="text-2xl font-medium">Colisões</h1>
+<p class="text-secondary-ink mt-1 max-w-prose text-sm">
+  Arquivos com o mesmo caminho em mais de uma conta. Na pasta unificada só um deles pode aparecer,
+  então apague ou renomeie as cópias pelo OneDrive.
+</p>
+
+@if (error(); as error) {
+  <div class="alert alert-soft alert-error mt-8" role="alert">{{ error.message }}</div>
+} @else if (report(); as report) {
+  @if (report.collisions.length === 0) {
+    <p class="mt-8 flex items-center gap-2 text-sm">
+      <svg lucideCircleCheck class="text-success"></svg>
+      Nenhum caminho repetido entre as contas
+    </p>
+  } @else {
+    <ul class="mt-8 flex flex-col gap-4">
+      @for (collision of report.collisions; track collision.path) {
+        <li class="rounded-box border border-base-300 bg-base-100 p-5">
+          <p class="truncate font-medium" [title]="collision.path">
+            {{ collision.items[0]?.path?.split('/')?.at(-1) }}
+          </p>
+          <a
+            class="figure text-muted block truncate text-xs hover:underline"
+            routerLink="/library"
+            [queryParams]="{ path: parentOf(collision.path) }"
+            >{{ parentOf(collision.path) || 'Acervo' }}</a
+          >
+          <table class="table table-sm mt-3">
+            <tbody>
+              @for (item of collision.items; track item.accountId) {
+                <tr>
+                  <td class="max-w-0 w-full pl-0">
+                    <span class="flex items-center gap-2">
+                      <span
+                        class="size-2.5 shrink-0 rounded-[3px]"
+                        [class]="swatch(item.accountId)"
+                      ></span>
+                      <span class="truncate">{{ email(item.accountId) }}</span>
+                    </span>
+                  </td>
+                  <td class="text-secondary-ink whitespace-nowrap">
+                    {{ item.isFolder ? 'Pasta' : 'Arquivo' }}
+                  </td>
+                  <td class="figure whitespace-nowrap text-right">{{ item.size | bytes }}</td>
+                  <td class="text-muted hidden whitespace-nowrap pr-0 sm:table-cell">
+                    {{ item.modifiedAt | date: 'dd/MM/yyyy' }}
+                  </td>
+                </tr>
+              }
+            </tbody>
+          </table>
+        </li>
+      }
+    </ul>
+  }
+} @else {
+  <div class="mt-8 flex flex-col gap-4" aria-busy="true">
+    <div class="skeleton h-28"></div>
+  </div>
+}

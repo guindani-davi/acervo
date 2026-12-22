@@ -3,12 +3,15 @@ import { rxResource } from '@angular/core/rxjs-interop';
 import { firstValueFrom } from 'rxjs';
 import type { AccountSummary } from '../../../core/ipc/bindings/AccountSummary';
 import { errorMessageOf, IpcError } from '../../../core/ipc/ipc-error';
+import { SyncStore } from '../../library/state/sync.store';
 import { IAccountsApi } from '../data/i.accounts.api';
 
 /** Contas conectadas e o login em andamento. */
 @Injectable()
 export class AccountsStore {
   private readonly api = inject(IAccountsApi);
+  /** Avisado quando as contas mudam, para o acervo recarregar (ausente nos testes desta tela). */
+  private readonly sync = inject(SyncStore, { optional: true });
 
   private readonly accountsResource = rxResource({ stream: () => this.api.list() });
   private readonly loggingIn = signal(false);
@@ -43,6 +46,7 @@ export class AccountsStore {
     try {
       const account = await firstValueFrom(this.api.add());
       this.refresh();
+      this.sync?.bump();
       return account;
     } catch (error) {
       if (IpcError.from(error).code === 'login_cancelled') return null;
@@ -59,5 +63,6 @@ export class AccountsStore {
   public async removeAccount(accountId: string): Promise<void> {
     await firstValueFrom(this.api.remove(accountId));
     this.refresh();
+    this.sync?.bump();
   }
 }

@@ -1,0 +1,80 @@
+import { computed, DestroyRef, Injectable, inject, signal } from '@angular/core';
+import { rxResource, takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import type { SyncStatus } from '../../../core/ipc/bindings/SyncStatus';
+import { IpcError } from '../../../core/ipc/ipc-error';
+import { ILibraryApi } from '../data/i.library.api';
+
+/** Intervalo para atualizar os "há 3 min". */
+const CLOCK_TICK_MS = 30_000;
+
+/**
+ * Sincronização das contas e números do índice. Os eventos do Rust mantêm a situação de cada
+ * conta em dia; `version` muda quando o índice muda, para as telas recarregarem.
+ */
+@Injectable()
+export class SyncStore {
+  private readonly api = inject(ILibraryApi);
+  private readonly overrides = signal<ReadonlyMap<string, SyncStatus>>(new Map());
+
+  /** Aumenta a cada mudança no índice. */
+  public readonly version = signal(0);
+  /** Hora atual, atualizada de tempos em tempos. */
+  public readonly now = signal(Date.now());
+
+  private readonly statusesResource = rxResource({
+    params: () => this.version(),
+    stream: () => this.api.syncStatuses(),
+  });
+
+  private readonly overviewResource = rxResource({
+    params: () => this.version(),
+    stream: () => this.api.overview(),
+  });
+
+  /** A situação de cada conta: a última que chegou por evento, senão a consultada. */
+  public readonly statuses = computed<SyncStatus[]>(() => {
+    const overrides = this.overrides();
+    return (this.statusesResource.value() ?? []).map(
+      (status) => overrides.get(status.accountId) ?? status,
+    );
+  });
+  public readonly overview = computed(() => this.overviewResource.value() ?? null);
+  public readonly overviewLoading = this.overviewResource.isLoading;
+  public readonly overviewError = computed(() => {
+    const error = this.overviewResource.error();
+    return error ? IpcError.from(error) : null;
+  });
+  public readonly isSyncing = computed(() =>
+    this.statuses().some((status) => status.state.kind === 'syncing'),
+  );
+  public readonly collisionCount = computed(() => this.overview()?.collisions ?? 0);
+
+  public constructor() {
+    const destroyRef = inject(DestroyRef);
+    this.api
+      .statusChanges()
+      .pipe(takeUntilDestroyed(destroyRef))
+      .subscribe((status) => {
+        const next = new Map(this.overrides());
+        next.set(status.accountId, status);
+        this.overrides.set(next);
+      });
+    this.api
+      .libraryChanges()
+      .pipe(takeUntilDestroyed(destroyRef))
+      .subscribe(() => this.bump());
+
+    const clock = setInterval(() => this.now.set(Date.now()), CLOCK_TICK_MS);
+    destroyRef.onDestroy(() => clearInterval(clock));
+  }
+
+  public syncNow(): void {
+    this.api.syncNow().subscribe();
+  }
+
+  /** Recarrega tudo (depois de conectar ou desconectar uma conta). */
+  public bump(): void {
+    this.overrides.set(new Map());
+    this.version.update((value) => value + 1);
+  }
+}

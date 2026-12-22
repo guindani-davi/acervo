@@ -1,7 +1,21 @@
-import { Component, signal } from '@angular/core';
+import { Component, inject, signal } from '@angular/core';
 import { RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
 import { isTauri } from '@tauri-apps/api/core';
-import { LucideCloud, LucideMenu, LucideSettings } from '@lucide/angular';
+import {
+  LucideCloud,
+  LucideCopy,
+  LucideFolderTree,
+  LucideHouse,
+  LucideMenu,
+  LucideSettings,
+} from '@lucide/angular';
+import { SyncStore } from '../../features/library/state/sync.store';
+
+interface NavItem {
+  readonly path: string;
+  readonly label: string;
+  readonly icon: 'home' | 'library' | 'collisions' | 'accounts';
+}
 
 /**
  * Casca do app: barra lateral fixa em janelas largas; em janelas estreitas, cabeçalho com botão
@@ -9,7 +23,17 @@ import { LucideCloud, LucideMenu, LucideSettings } from '@lucide/angular';
  */
 @Component({
   selector: 'app-shell',
-  imports: [RouterOutlet, RouterLink, RouterLinkActive, LucideCloud, LucideMenu, LucideSettings],
+  imports: [
+    RouterOutlet,
+    RouterLink,
+    RouterLinkActive,
+    LucideCloud,
+    LucideCopy,
+    LucideFolderTree,
+    LucideHouse,
+    LucideMenu,
+    LucideSettings,
+  ],
   template: `
     <div class="drawer lg:drawer-open">
       <input
@@ -51,19 +75,48 @@ import { LucideCloud, LucideMenu, LucideSettings } from '@lucide/angular';
         <aside class="flex min-h-full w-60 flex-col border-r border-base-300 bg-base-100">
           <a class="flex h-14 items-center px-6 text-base font-medium" routerLink="/">Acervo</a>
           <ul class="menu w-full gap-1 px-3" aria-label="Principal">
-            <li>
-              <a
-                routerLink="/accounts"
-                routerLinkActive="menu-active"
-                ariaCurrentWhenActive="page"
-                (click)="menuOpen.set(false)"
-              >
-                <svg lucideCloud></svg>
-                Contas
-              </a>
-            </li>
+            @for (item of nav; track item.path) {
+              <li>
+                <a
+                  [routerLink]="item.path"
+                  routerLinkActive="menu-active"
+                  ariaCurrentWhenActive="page"
+                  (click)="menuOpen.set(false)"
+                >
+                  @switch (item.icon) {
+                    @case ('home') {
+                      <svg lucideHouse></svg>
+                    }
+                    @case ('library') {
+                      <svg lucideFolderTree></svg>
+                    }
+                    @case ('collisions') {
+                      <svg lucideCopy></svg>
+                    }
+                    @case ('accounts') {
+                      <svg lucideCloud></svg>
+                    }
+                  }
+                  {{ item.label }}
+                  @if (item.icon === 'collisions' && sync.collisionCount() > 0) {
+                    <span class="figure text-warning ml-auto text-xs">{{
+                      sync.collisionCount()
+                    }}</span>
+                  }
+                </a>
+              </li>
+            }
           </ul>
-          <ul class="menu mt-auto w-full gap-1 border-t border-base-300 px-3 py-3">
+          <p
+            class="text-muted mt-auto flex items-center gap-2 px-6 pb-3 text-xs"
+            aria-live="polite"
+          >
+            @if (sync.isSyncing()) {
+              <span class="loading loading-spinner loading-xs" aria-hidden="true"></span>
+              Sincronizando
+            }
+          </p>
+          <ul class="menu w-full gap-1 border-t border-base-300 px-3 py-3">
             <li>
               <a
                 routerLink="/settings"
@@ -82,7 +135,14 @@ import { LucideCloud, LucideMenu, LucideSettings } from '@lucide/angular';
   `,
 })
 export class Shell {
+  protected readonly sync = inject(SyncStore);
   protected readonly menuOpen = signal(false);
+  protected readonly nav: readonly NavItem[] = [
+    { path: '/home', label: 'Início', icon: 'home' },
+    { path: '/library', label: 'Explorar', icon: 'library' },
+    { path: '/collisions', label: 'Colisões', icon: 'collisions' },
+    { path: '/accounts', label: 'Contas', icon: 'accounts' },
+  ];
   /** No navegador (`ng serve`), sem o Rust por trás, as APIs usam dados de exemplo. */
   protected readonly demo = !isTauri();
 }

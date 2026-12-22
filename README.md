@@ -52,7 +52,7 @@ o publica como artefato da execução (`acervo-instalador-windows`).
 npm run dev:ui
 ```
 
-Fora do Tauri, a interface usa dados de exemplo (`ui/src/app/testing/accounts.fake-api.ts`) e
+Fora do Tauri, a interface usa dados de exemplo (`ui/src/app/testing/*.fake-api.ts`) e
 mostra um aviso no topo. Serve para ajustar o visual sem o Rust.
 
 ## Testes
@@ -69,8 +69,21 @@ Roda `cargo test --workspace` e os testes da interface (Vitest).
 cargo run -p acervo-cli -- accounts
 ```
 
-Comandos: `accounts`, `login`, `logout <e-mail>`, `ls <e-mail> [caminho]`. Usa a mesma
-configuração e o mesmo cofre de credenciais do app.
+Comandos:
+
+| Comando | O que faz |
+|---|---|
+| `accounts` | contas conectadas, situação e espaço |
+| `login` / `logout <e-mail>` | conecta ou desconecta uma conta |
+| `ls <e-mail> [caminho]` | lista uma pasta de uma conta, direto do OneDrive |
+| `sync` | atualiza o índice com as mudanças de todas as contas |
+| `tree [caminho]` | lista uma pasta do acervo unificado, pelo índice |
+| `find <texto>` | busca por nome no acervo inteiro |
+| `collisions` | caminhos que existem em mais de uma conta |
+| `stats` | números por conta, com quantos arquivos trouxeram cada hash |
+
+Usa a mesma configuração, o mesmo índice e o mesmo cofre de credenciais do app. Com o app aberto,
+os dois disputam o índice; prefira um de cada vez.
 
 ## Onde ficam os dados
 
@@ -78,7 +91,11 @@ configuração e o mesmo cofre de credenciais do app.
 |---|---|
 | Contas conectadas e preferências | `%APPDATA%\Acervo\config\config.toml` |
 | Refresh tokens | Gerenciador de Credenciais do Windows, serviço `Acervo` |
+| Índice do acervo (SQLite) | `%LOCALAPPDATA%\Acervo\data\index.sqlite3`; pode ser apagado, é refeito na próxima sincronização |
 | Tema da interface | armazenamento local do WebView2 |
+
+O intervalo entre sincronizações (padrão 5 min) muda em Configurações › Sincronização ou com
+`sync-interval-minutes = 10` no `config.toml`.
 
 O client ID do registro no Microsoft Entra fica no código (`crates/graph/src/auth.rs`) e pode ser
 trocado com `client-id = "..."` no `config.toml`.

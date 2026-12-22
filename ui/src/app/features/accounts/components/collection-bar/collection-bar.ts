@@ -1,7 +1,7 @@
 import { Component, computed, input } from '@angular/core';
 import { BytesPipe } from '../../../../core/formatting/bytes.pipe';
 import type { AccountSummary } from '../../../../core/ipc/bindings/AccountSummary';
-import { swatchFor } from '../account-swatch';
+import { swatchFor } from '../../../../ui/account-swatch';
 
 interface Segment {
   readonly id: string;

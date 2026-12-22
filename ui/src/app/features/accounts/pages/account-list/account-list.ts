@@ -5,7 +5,7 @@ import type { AccountSummary } from '../../../../core/ipc/bindings/AccountSummar
 import { errorMessageOf } from '../../../../core/ipc/ipc-error';
 import { ConfirmService } from '../../../../ui/confirm-dialog/confirm.service';
 import { AccountCard } from '../../components/account-card/account-card';
-import { swatchFor } from '../../components/account-swatch';
+import { swatchFor } from '../../../../ui/account-swatch';
 import { CollectionBar } from '../../components/collection-bar/collection-bar';
 import { AccountsStore } from '../../state/accounts.store';
 

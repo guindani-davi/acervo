@@ -4,16 +4,18 @@ import { type Appearance, ThemeMode } from '../../../../core/appearance/appearan
 import { DAISY_THEMES, type DaisyTheme } from '../../../../core/appearance/daisy-themes';
 import { LucideCheck } from '@lucide/angular';
 import { ThemeService } from '../../../../core/appearance/theme.service';
+import { SettingsTabs } from '../../../../ui/settings-tabs';
 
 type Slot = 'lightTheme' | 'darkTheme' | 'fixedTheme';
 
 /** Configurações › Aparência: o tema do DaisyUI, guardado neste computador. */
 @Component({
   selector: 'app-appearance-settings',
-  imports: [NgTemplateOutlet, LucideCheck],
+  imports: [NgTemplateOutlet, LucideCheck, SettingsTabs],
   template: `
-    <h1 class="text-2xl font-medium">Aparência</h1>
-    <p class="text-secondary-ink mt-2 max-w-prose text-sm">
+    <h1 class="text-2xl font-medium">Configurações</h1>
+    <app-settings-tabs class="mt-4 block" />
+    <p class="text-secondary-ink mt-8 max-w-prose text-sm">
       No automático, o Acervo troca entre o tema claro e o escuro junto com o Windows.
     </p>
 

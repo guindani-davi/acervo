@@ -1,0 +1,53 @@
+import type { Observable } from 'rxjs';
+import type { CollisionReport } from '../../../../core/ipc/bindings/CollisionReport';
+import type { LibraryListing } from '../../../../core/ipc/bindings/LibraryListing';
+import type { LibraryOverview } from '../../../../core/ipc/bindings/LibraryOverview';
+import type { SearchResults } from '../../../../core/ipc/bindings/SearchResults';
+import type { Settings } from '../../../../core/ipc/bindings/Settings';
+import type { SyncStatus } from '../../../../core/ipc/bindings/SyncStatus';
+import { command } from '../../../../core/ipc/command';
+import { event, LIBRARY_CHANGED_EVENT, SYNC_STATUS_EVENT } from '../../../../core/ipc/events';
+import { ILibraryApi } from '../i.library.api';
+
+/** Commands de `app/src/commands/library.rs` e eventos de `app/src/events.rs`. */
+export class LibraryTauriApi extends ILibraryApi {
+  public override list(path: string): Observable<LibraryListing> {
+    return command('library_list', { path });
+  }
+
+  public override search(query: string): Observable<SearchResults> {
+    return command('library_search', { query });
+  }
+
+  public override collisions(): Observable<CollisionReport> {
+    return command('library_collisions');
+  }
+
+  public override overview(): Observable<LibraryOverview> {
+    return command('library_overview');
+  }
+
+  public override syncStatuses(): Observable<SyncStatus[]> {
+    return command('sync_statuses');
+  }
+
+  public override syncNow(): Observable<void> {
+    return command('sync_now');
+  }
+
+  public override settings(): Observable<Settings> {
+    return command('get_settings');
+  }
+
+  public override saveSettings(settings: Settings): Observable<Settings> {
+    return command('save_settings', { settings });
+  }
+
+  public override statusChanges(): Observable<SyncStatus> {
+    return event(SYNC_STATUS_EVENT);
+  }
+
+  public override libraryChanges(): Observable<void> {
+    return event(LIBRARY_CHANGED_EVENT);
+  }
+}

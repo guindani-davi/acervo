@@ -1,0 +1,288 @@
+import { delay, type Observable, of, Subject, throwError } from 'rxjs';
+import type { AccountRef } from '../core/ipc/bindings/AccountRef';
+import type { CollisionReport } from '../core/ipc/bindings/CollisionReport';
+import type { LibraryEntry } from '../core/ipc/bindings/LibraryEntry';
+import type { LibraryListing } from '../core/ipc/bindings/LibraryListing';
+import type { LibraryOverview } from '../core/ipc/bindings/LibraryOverview';
+import type { SearchResults } from '../core/ipc/bindings/SearchResults';
+import type { Settings } from '../core/ipc/bindings/Settings';
+import type { SyncStatus } from '../core/ipc/bindings/SyncStatus';
+import { IpcError } from '../core/ipc/ipc-error';
+import { ILibraryApi } from '../features/library/data/i.library.api';
+
+const GB = 1024 ** 3;
+const MB = 1024 ** 2;
+
+export const SAMPLE_ACCOUNT_REFS: AccountRef[] = [
+  { id: 'a1', email: 'acervo.um@outlook.com' },
+  { id: 'a2', email: 'acervo.dois@outlook.com' },
+  { id: 'a3', email: 'acervo.tres@outlook.com' },
+  { id: 'a4', email: 'familia@outlook.com' },
+];
+
+interface SampleFile {
+  readonly account: string;
+  readonly path: string;
+  readonly size: number;
+}
+
+/** Arquivos de exemplo, espalhados pelas contas como no acervo real. */
+export const SAMPLE_FILES: SampleFile[] = [
+  { account: 'a1', path: 'jogos/ps2/007 - Agent Under Fire (USA).7z', size: 2.1 * GB },
+  { account: 'a1', path: 'jogos/ps2/Blade II (USA).7z', size: 1.4 * GB },
+  { account: 'a1', path: 'jogos/ps2/God of War (USA).7z', size: 3.9 * GB },
+  { account: 'a2', path: 'jogos/ps2/Shadow of the Colossus (USA).7z', size: 2.7 * GB },
+  { account: 'a2', path: 'jogos/3ds/Pokemon X (USA) (En,Fr,Es) (Rev 1).7z', size: 1.6 * GB },
+  { account: 'a2', path: 'jogos/3ds/Pokemon Y (USA) (En,Fr,Es) (Rev 1).7z', size: 1.6 * GB },
+  { account: 'a3', path: 'jogos/snes/Chrono Trigger (USA).7z', size: 2.4 * MB },
+  { account: 'a3', path: 'jogos/snes/Super Metroid (Japan, USA) (En,Ja).7z', size: 1.9 * MB },
+  { account: 'a1', path: 'jogos/snes/Super Metroid (Japan, USA) (En,Ja).7z', size: 1.9 * MB },
+  { account: 'a3', path: 'jogos/switch/Pokémon Legends Arceus.nsp', size: 6.2 * GB },
+  { account: 'a1', path: 'filmes/Central do Brasil (1998).mkv', size: 4.3 * GB },
+  { account: 'a2', path: 'filmes/Cidade de Deus (2002).mkv', size: 6.8 * GB },
+  { account: 'a3', path: 'séries/Hoje É Dia de Maria/S01E01.mkv', size: 820 * MB },
+  { account: 'a3', path: 'séries/Hoje É Dia de Maria/S01E02.mkv', size: 790 * MB },
+  { account: 'a4', path: 'livros/Grande Sertão Veredas.epub', size: 2.2 * MB },
+  {
+    account: 'a4',
+    path: 'músicas/Clube da Esquina/01 Tudo Que Você Podia Ser.flac',
+    size: 21 * MB,
+  },
+];
+
+const MINUTE = 60_000;
+
+export function sampleStatuses(now = Date.now()): SyncStatus[] {
+  return [
+    {
+      accountId: 'a1',
+      email: 'acervo.um@outlook.com',
+      state: { kind: 'idle' },
+      lastSyncAt: now - 2 * MINUTE,
+    },
+    {
+      accountId: 'a2',
+      email: 'acervo.dois@outlook.com',
+      state: { kind: 'syncing', itemsSeen: 12_000 },
+      lastSyncAt: now - 7 * MINUTE,
+    },
+    {
+      accountId: 'a3',
+      email: 'acervo.tres@outlook.com',
+      state: { kind: 'idle' },
+      lastSyncAt: now - 3 * MINUTE,
+    },
+    {
+      accountId: 'a4',
+      email: 'familia@outlook.com',
+      state: { kind: 'needsLogin' },
+      lastSyncAt: now - 3 * 24 * 60 * MINUTE,
+    },
+  ];
+}
+
+const fold = (text: string): string => text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+
+const parentOf = (path: string): string => path.split('/').slice(0, -1).join('/');
+
+const nameOf = (path: string): string => path.split('/').at(-1) ?? path;
+
+interface Row {
+  readonly account: string;
+  readonly path: string;
+  readonly isFolder: boolean;
+  readonly size: number;
+}
+
+/**
+ * API em memória do acervo: nos testes e no `ng serve`. Junta as contas do mesmo jeito que o
+ * índice em Rust (pastas pelo caminho, sem diferença de maiúsculas; arquivos repetidos marcados
+ * como colisão).
+ */
+export class LibraryFakeApi extends ILibraryApi {
+  public files: SampleFile[];
+  public statuses: SyncStatus[];
+  public settingsValue: Settings = { syncIntervalMinutes: 5 };
+  public syncRequests = 0;
+  public readonly statusEvents = new Subject<SyncStatus>();
+  public readonly libraryEvents = new Subject<void>();
+
+  public constructor(
+    files: SampleFile[] = SAMPLE_FILES,
+    statuses: SyncStatus[] = sampleStatuses(),
+    private readonly latency = 0,
+  ) {
+    super();
+    this.files = files;
+    this.statuses = statuses;
+  }
+
+  public override list(path: string): Observable<LibraryListing> {
+    const clean = path.split('/').filter(Boolean).join('/');
+    const rows = this.rows();
+    if (clean && !rows.some((row) => row.isFolder && fold(row.path) === fold(clean))) {
+      return this.fail('path_not_found', `a pasta ${clean} não existe no acervo`);
+    }
+    const children = rows.filter((row) => fold(parentOf(row.path)) === fold(clean));
+    return this.reply({ path: clean, entries: merge(children), accounts: SAMPLE_ACCOUNT_REFS });
+  }
+
+  public override search(query: string): Observable<SearchResults> {
+    const words = fold(query).split(/\s+/).filter(Boolean);
+    const matches = words.length
+      ? this.rows().filter((row) => words.every((word) => fold(nameOf(row.path)).includes(word)))
+      : [];
+    return this.reply({
+      query: query.trim(),
+      entries: merge(matches),
+      truncated: false,
+      accounts: SAMPLE_ACCOUNT_REFS,
+    });
+  }
+
+  public override collisions(): Observable<CollisionReport> {
+    return this.reply({ collisions: this.collisionGroups(), accounts: SAMPLE_ACCOUNT_REFS });
+  }
+
+  public override overview(): Observable<LibraryOverview> {
+    const rows = this.rows();
+    const accounts = SAMPLE_ACCOUNT_REFS.map((ref) => {
+      const own = rows.filter((row) => row.account === ref.id);
+      const files = own.filter((row) => !row.isFolder);
+      return {
+        accountId: ref.id,
+        email: ref.email,
+        files: files.length,
+        folders: own.length - files.length,
+        size: files.reduce((sum, row) => sum + row.size, 0),
+        withCrc32: 0,
+        withSha1: files.length,
+        withQuickXor: files.length,
+      };
+    });
+    return this.reply({
+      files: accounts.reduce((sum, account) => sum + account.files, 0),
+      folders: accounts.reduce((sum, account) => sum + account.folders, 0),
+      size: accounts.reduce((sum, account) => sum + account.size, 0),
+      collisions: this.collisionGroups().length,
+      accounts,
+    });
+  }
+
+  public override syncStatuses(): Observable<SyncStatus[]> {
+    return this.reply(this.statuses);
+  }
+
+  public override syncNow(): Observable<void> {
+    this.syncRequests += 1;
+    return this.reply(undefined);
+  }
+
+  public override settings(): Observable<Settings> {
+    return this.reply(this.settingsValue);
+  }
+
+  public override saveSettings(settings: Settings): Observable<Settings> {
+    this.settingsValue = {
+      syncIntervalMinutes: Math.min(Math.max(settings.syncIntervalMinutes, 1), 1440),
+    };
+    return this.reply(this.settingsValue);
+  }
+
+  public override statusChanges(): Observable<SyncStatus> {
+    return this.statusEvents;
+  }
+
+  public override libraryChanges(): Observable<void> {
+    return this.libraryEvents;
+  }
+
+  /** Arquivos e as pastas implícitas no caminho de cada um. */
+  private rows(): Row[] {
+    const rows = new Map<string, Row>();
+    for (const file of this.files) {
+      rows.set(`${file.account}:${file.path}`, { ...file, isFolder: false });
+      const segments = file.path.split('/');
+      for (let depth = 1; depth < segments.length; depth += 1) {
+        const path = segments.slice(0, depth).join('/');
+        const key = `${file.account}:${path}`;
+        const existing = rows.get(key);
+        rows.set(key, {
+          account: file.account,
+          path,
+          isFolder: true,
+          size: (existing?.size ?? 0) + file.size,
+        });
+      }
+    }
+    return [...rows.values()];
+  }
+
+  private collisionGroups(): CollisionReport['collisions'] {
+    const groups = new Map<string, Row[]>();
+    for (const row of this.rows()) {
+      const group = groups.get(fold(row.path)) ?? [];
+      group.push(row);
+      groups.set(fold(row.path), group);
+    }
+    return [...groups.values()]
+      .filter((group) => group.length > 1 && group.some((row) => !row.isFolder))
+      .map((group) => ({
+        path: group[0]!.path,
+        items: group.map((row) => ({
+          accountId: row.account,
+          path: row.path,
+          isFolder: row.isFolder,
+          size: row.size,
+          modifiedAt: '2026-11-20T18:30:00Z',
+        })),
+      }));
+  }
+
+  private reply<T>(value: T): Observable<T> {
+    return of(value).pipe(delay(this.latency));
+  }
+
+  private fail<T>(code: string, message: string): Observable<T> {
+    return throwError(() => new IpcError(code, message)).pipe(delay(this.latency));
+  }
+}
+
+/** Pastas iguais viram uma entrada só; arquivos repetidos ficam separados e marcados. */
+function merge(rows: Row[]): LibraryEntry[] {
+  const groups = new Map<string, Row[]>();
+  for (const row of rows) {
+    const group = groups.get(fold(row.path)) ?? [];
+    group.push(row);
+    groups.set(fold(row.path), group);
+  }
+  const entries: LibraryEntry[] = [];
+  for (const group of groups.values()) {
+    if (group.every((row) => row.isFolder)) {
+      entries.push({
+        name: nameOf(group[0]!.path),
+        path: group[0]!.path,
+        isFolder: true,
+        size: group.reduce((sum, row) => sum + row.size, 0),
+        modifiedAt: '2026-12-01T10:00:00Z',
+        accounts: [...new Set(group.map((row) => row.account))],
+        collision: false,
+      });
+    } else {
+      for (const row of group) {
+        entries.push({
+          name: nameOf(row.path),
+          path: row.path,
+          isFolder: row.isFolder,
+          size: row.size,
+          modifiedAt: '2026-11-20T18:30:00Z',
+          accounts: [row.account],
+          collision: group.length > 1,
+        });
+      }
+    }
+  }
+  return entries.sort(
+    (a, b) => Number(b.isFolder) - Number(a.isFolder) || fold(a.name).localeCompare(fold(b.name)),
+  );
+}
