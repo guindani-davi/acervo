@@ -49,6 +49,9 @@ registrado. É gratuito.
 O mesmo client ID serve para as 4 contas: cada conta faz login uma vez e
 consente.
 
+**Client ID do Acervo:** `9ec75fb5-4687-415d-aa2f-93dac06da223`. Não é segredo:
+fica no código como valor padrão e pode ser trocado na configuração.
+
 ### 2.2 Autenticação (OAuth 2.0)
 
 - Endpoint: `https://login.microsoftonline.com/consumers/oauth2/v2.0/...`
@@ -348,6 +351,31 @@ Alternativa considerada e descartada: o Windows ler o acervo **pelo servidor**
 via SMB do mount do rclone. Dispensaria o app Windows, mas depende do notebook
 ligado, faz o download passar por ele e perde a integração com o Explorer.
 
+### 6.1 Versão web (futuro, não planejada agora)
+
+O que uma versão web acrescentaria hoje é pouco:
+- **Consumir mídia** de qualquer aparelho já é papel do Jellyfin, do servidor
+  de música e, se quiser, de um servidor de livros (Kavita/Komga) sobre o mesmo
+  mount do rclone;
+- **jogos** não rodam no navegador;
+- **gerenciar cada conta** (upload, mover, lixeira) o onedrive.com já faz.
+
+O que sobraria é a visão unificada e a busca no acervo inteiro pelo celular ou
+por outro PC. Se isso fizer falta, o caminho é:
+
+- um binário `acervo-server` (axum) no notebook, usando os mesmos crates
+  portáveis `graph`/`index`/`engine`, com o índice sempre atualizado e os
+  tokens guardados num lugar só;
+- a **mesma interface Angular**, com implementações HTTP dos contratos
+  (`accounts.http-api.ts` ao lado de `accounts.tauri-api.ts`). É exatamente o
+  padrão do Financeiro;
+- acesso só pela rede de casa ou por VPN (Tailscale), **nunca** com porta
+  aberta na internet, porque o servidor guarda acesso às 4 contas.
+
+Alternativa descartada: um site estático que fala direto com o Graph no
+navegador. Cada aparelho teria que logar as 4 contas, e montar a árvore unificada
+exigiria listar centenas de milhares de itens a cada visita.
+
 ## 7. Fases (app Windows)
 
 | Fase | Entrega | Testável onde |
@@ -375,6 +403,9 @@ compila para `x86_64-pc-windows-*`.
 - Cache local: 50 GB, configurável e fácil de mudar.
 - RetroArch: escaneamento manual. O app não gera playlists.
 - Interface gráfica: Tauri 2 + Angular 22 + DaisyUI, nos padrões do Financeiro, com tray e janela destruída ao fechar.
+- Versão web: **não agora**. A porta fica aberta pelo desenho (núcleo portável,
+  contratos `I*Api` na interface), e a decisão será reavaliada depois da fase 4.
+  Se vier, roda no notebook Ubuntu (ver §6.1).
 - App próprio só para Windows. O servidor Linux usa rclone, e o núcleo fica
   portável.
 
