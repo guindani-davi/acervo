@@ -140,31 +140,104 @@ instantaneamente.
 O índice (árvore unificada, mapeamento, `deltaLink` por conta, estado de cada
 arquivo) fica num **SQLite** local (`rusqlite`).
 
-## 4. Arquitetura proposta (workspace Cargo)
+## 4. Arquitetura e interface
 
-O núcleo é **portável** e só a camada de montagem depende do sistema
-operacional. Isso mantém aberta a porta para Linux sem custo agora (ver §6).
+### 4.1 Processo único com Tauri
+
+O Acervo é **um app Tauri 2**: um único executável em que o motor Rust e a
+interface Angular vivem juntos.
+
+- O **motor** (índice, sincronização, callbacks da cfapi) roda o tempo todo,
+  porque o Windows precisa dele para entregar os arquivos.
+- O **ícone na bandeja** fica sempre presente e mostra o estado (ok,
+  sincronizando, erro, conta precisando de login). O menu tem *Abrir*,
+  *Pausar sincronização*, *Abrir pasta Acervo* e *Sair*.
+- A **janela** só existe quando aberta. Ao fechar, ela é **destruída**, não
+  escondida, e o WebView2 libera a memória (~100 MB). Sem janela, sobra só o
+  motor, com poucos MB. É isso que mantém o app leve.
+- O WebView2 já vem no Windows 10/11, então o instalador fica com poucos MB,
+  bem diferente de um app Electron.
+
+Alternativa descartada: um serviço em segundo plano separado de uma GUI que se
+conecta a ele via pipe. Isso daria mais isolamento, mas dois processos, um
+protocolo próprio e mais complexidade para um app de um usuário só.
+
+### 4.2 Estrutura do repositório
+
+O núcleo continua **portável** e só a camada de montagem depende do sistema
+operacional (ver §6).
 
 ```
 acervo/
+├─ Cargo.toml              # workspace
 ├─ crates/
-│  ├─ graph/     # [portável] cliente HTTP do Graph: auth, delta, download (Range), upload, retry/throttling
-│  ├─ index/     # [portável] SQLite: itens por conta, árvore unificada, conflitos, placement
-│  ├─ engine/    # [portável] loop de delta por conta, fila de downloads/uploads, cache
-│  ├─ winsync/   # [Windows] sync root + placeholders + callbacks via cloud-filter
-│  └─ app/       # binário: tray icon, config, CLI de administração
+│  ├─ graph/               # [portável] cliente HTTP do Graph: auth, delta, download (Range), upload, retry/throttling
+│  ├─ index/               # [portável] SQLite: itens por conta, árvore unificada, colisões, placement
+│  ├─ engine/              # [portável] loop de delta por conta, fila de transferências, cache, eventos
+│  ├─ winsync/             # [Windows] sync root + placeholders + callbacks via cloud-filter
+│  └─ cli/                 # [portável] CLI de diagnóstico (testes no Linux, depuração)
+├─ app/                    # Tauri (Rust): commands, eventos, tray, liga engine + winsync
+├─ ui/                     # Angular (front-end da janela)
+├─ package.json            # workspace npm (ui), prettier, husky, como no Financeiro
 └─ docs/
 ```
 
-Um eventual `fusemount/` (Linux, crate `fuser`) seria só mais uma camada sobre
-o mesmo `engine`.
+Bibliotecas candidatas no Rust: `tauri` (com `tray-icon`), `tokio`, `reqwest`
+(rustls), `oauth2`, `keyring`, `rusqlite`, `serde`/`toml`, `tracing`,
+`cloud-filter`, `windows` e `ts-rs` (ver §4.4).
 
-Bibliotecas candidatas: `tokio`, `reqwest` (rustls), `oauth2`, `keyring`,
-`rusqlite`, `serde`/`toml`, `tracing`, `cloud-filter`, `windows`, `tray-icon`.
+### 4.3 Interface: Angular + DaisyUI, nos padrões do Financeiro
 
-Interface: começar com **CLI + ícone na bandeja** (`acervo login`,
-`acervo status`, `acervo pin jogos/snes`). Uma janela de configurações
-(egui ou Tauri) só se fizer falta.
+A interface segue o `docs/arquitetura/03-frontend.md` do repositório
+**financeiro**, com as adaptações abaixo:
+
+| Tema | No Acervo |
+|---|---|
+| Framework | **Angular 22**: zoneless, OnPush, Signal Forms, `rxResource`, controle de fluxo nativo, Vitest. Nada experimental |
+| Estilo | **Tailwind 4 + DaisyUI 5**, cores só dos papéis do tema, temas do DaisyUI escolhidos em Configurações › Aparência (Automático claro/escuro ou Fixo) |
+| Ícones / fontes | lucide (`@lucide/angular`, 18 px, traço 1,5), IBM Plex Sans + IBM Plex Mono (tamanhos, contagens e caminhos em mono) |
+| Pastas | Por feature (`core/`, `ui/`, `layout/`, `features/<x>/{data,state,pages,forms}`), uma feature não importa outra, `ui/` só com `input()`/`output()` |
+| Nomes | `account-list.ts`, `IAccountsApi`, `AccountsStore`, `AccountMapper`, prefixo `app-`, textos em português, rotas em inglês |
+| Prettier / editorconfig | Os mesmos do Financeiro (`singleQuote`, `printWidth: 100`, etc.) |
+| Acabamento | Passes da skill **unslop** nas telas, como no Financeiro |
+
+A diferença central está na camada de dados. No Financeiro o front fala HTTP
+com o Nest; aqui ele fala com o Rust pelo **IPC do Tauri**:
+
+| Financeiro | Acervo |
+|---|---|
+| `implementations/accounts.http-api.ts` (`HttpClient`) | `implementations/accounts.tauri-api.ts` (`invoke('list_accounts')`) |
+| recarregar ao voltar para a aba | **eventos** do Rust (`listen('sync-progress')`, `listen('transfer-updated')`) atualizam os stores em tempo real |
+| interceptores de auth/token | não existem: os tokens ficam no Rust e no Gerenciador de Credenciais, e o front **nunca** os vê |
+| fakes das APIs nos testes | os mesmos fakes também permitem rodar `ng serve` no navegador, sem Tauri, para iterar no visual |
+
+O contrato abstrato (`IAccountsApi`) continua igual. Só a implementação muda,
+e por isso o padrão do Financeiro se encaixa sem esforço.
+
+### 4.4 Tipos compartilhados Rust ↔ TypeScript
+
+O papel do `@financeiro/shared` aqui é cumprido por **tipos gerados a partir
+do Rust** com `ts-rs`: as structs dos commands e eventos recebem
+`#[derive(TS)]` e o build gera `ui/src/app/core/ipc/bindings/*.ts`. Se um tipo
+mudar no Rust e o front não acompanhar, o build do Angular quebra. Um teste
+falha se os bindings estiverem desatualizados, como a lista de temas do
+Financeiro. O `tauri-specta`, que geraria até as chamadas, foi descartado por
+ainda não ter versão estável.
+
+### 4.5 Telas
+
+| Tela | Conteúdo | Fase |
+|---|---|---|
+| **Início** | estado geral, um card por conta (e-mail, uso/cota em barra, último sync, situação), uso do cache (x de 50 GB), transferências em andamento, alertas | 1 |
+| **Contas** | adicionar conta (abre o navegador para o login), reautenticar, remover, pasta-base por conta (padrão `Acervo/`) | 0 |
+| **Explorar** | a árvore unificada vinda do índice: navegar, **buscar por nome no acervo inteiro** (instantâneo, sem tocar na nuvem), ver em que conta está cada item, tamanho e estado (só nuvem / parcial / local / fixado). Ações: fixar, liberar espaço, abrir no Explorer | 1 (navegar e buscar), 3 (ações) |
+| **Atividade** | fila de downloads/uploads com progresso, histórico recente, erros com detalhe | 2 |
+| **Configurações** | pasta local, **limite do cache** (campo simples, vale na hora), intervalo de sincronização, iniciar com o Windows, Aparência (tema) | 1–3 |
+| **Colisões** | arquivos com o mesmo caminho em contas diferentes (não deveriam existir, então a tela serve de verificação) | 1 |
+| *(fase 4)* **Destino de gravação** | política de placement e espaço livre por conta | 4 |
+
+Layout desktop: barra lateral fixa (`drawer lg:drawer-open`) com os destinos.
+É um app só de desktop, então não precisa de `dock` para celular.
 
 ## 5. Leitura sob demanda, cache e emuladores
 
@@ -279,12 +352,12 @@ ligado, faz o download passar por ele e perde a integração com o Explorer.
 
 | Fase | Entrega | Testável onde |
 |---|---|---|
-| **0. Spike de auth** | registro no Entra; `acervo login` para as 4 contas; listar `Acervo/` de cada uma | Linux/Windows |
-| **1. Índice** | delta de todas as contas para o SQLite, só dentro de `Acervo/`; árvore unificada; `acervo ls jogos/snes`; relatório de colisões; **verificar quais hashes vêm** | Linux/Windows |
-| **2. Montagem só leitura (MVP)** | sync root, placeholders populados sob demanda e **hidratação parcial por intervalo**. **Aqui o RetroArch já funciona** (escaneamento manual). Medir quanto RetroArch/Eden leem. | Windows |
-| **3. Cache e pin** | limite de cache configurável (50 GB padrão) com remoção dos menos usados, pin/unpin, status no Explorer, delta aplicado nos placeholders | Windows |
+| **0. Base + auth** | registro no Entra; esqueleto Tauri + Angular (DaisyUI, temas, lateral); tela **Contas** com login das 4 contas; listar `Acervo/` de cada uma | Linux/Windows |
+| **1. Índice** | delta de todas as contas para o SQLite, só dentro de `Acervo/`; árvore unificada; telas **Início**, **Explorar** (navegar/buscar) e **Colisões**; **verificar quais hashes vêm** | Linux/Windows |
+| **2. Montagem só leitura (MVP)** | sync root, placeholders populados sob demanda e **hidratação parcial por intervalo**. **Aqui o RetroArch já funciona** (escaneamento manual). Tela **Atividade**. Medir quanto RetroArch/Eden leem. | Windows |
+| **3. Cache e pin** | limite de cache configurável na tela Configurações (50 GB padrão), ações de fixar/liberar no Explorar, com remoção dos menos usados, pin/unpin, status no Explorer, delta aplicado nos placeholders | Windows |
 | **4. Escrita** | criar/renomear/apagar local → nuvem, placement por espaço livre | Windows |
-| **5. Acabamento** | tray, iniciar com o Windows | Windows |
+| **5. Acabamento** | iniciar com o Windows, instalador, passes do unslop | Windows |
 
 Em paralelo, e independente: montar o servidor com rclone (§6).
 
@@ -301,6 +374,7 @@ compila para `x86_64-pc-windows-*`.
 - Pasta local: `%USERPROFILE%\Acervo`.
 - Cache local: 50 GB, configurável e fácil de mudar.
 - RetroArch: escaneamento manual. O app não gera playlists.
+- Interface gráfica: Tauri 2 + Angular 22 + DaisyUI, nos padrões do Financeiro, com tray e janela destruída ao fechar.
 - App próprio só para Windows. O servidor Linux usa rclone, e o núcleo fica
   portável.
 
