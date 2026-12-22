@@ -7,14 +7,22 @@ dispositivo" ou "liberar espaço".
 
 ## 1. O problema
 
-- Existem ~4 contas pessoais do OneDrive, todas com a mesma estrutura:
-  `Davi/jogos`, `Davi/livros`, `Davi/filmes`, `Davi/séries`, ...
+- São 4 contas pessoais do OneDrive, todas com a mesma estrutura:
+  `Davi/jogos`, `Davi/livros`, `Davi/filmes`, `Davi/séries`, `Davi/músicas`, ...
+- As contas são **complementares**: nenhum arquivo aparece em mais de uma.
+- Escala: 3 contas de 1 TB cheias e uma 4ª com ~950 GB em `Davi/`. Essa 4ª
+  conta também tem outras pastas na raiz (ex.: `Josiane/`), que **não** entram no
+  acervo. São ~4 TB e centenas de milhares de arquivos (ROMs até PS3+).
+- **Nada cabe localmente:** tudo fica na nuvem e é baixado sob demanda.
 - O cliente oficial só aceita **uma** conta pessoal por usuário do Windows.
-- Programas locais (ex.: RetroArch) precisam de **um caminho no disco** para
-  ler/escanear os arquivos.
+- Consumidores do acervo:
+  - **Windows:** RetroArch (jogos), Explorer, leitores de livros etc.
+  - **Servidor Ubuntu (notebook):** Jellyfin (filmes/séries), um servidor de
+    música, todos servindo a TV e outros aparelhos.
 
-Objetivo: uma pasta como `C:\Users\Davi\Acervo\` onde `jogos\` é a **união** de
-`Davi/jogos` de todas as contas.
+Objetivo: uma pasta como `C:\Users\Davi\Acervo\` que é a **união das pastas
+`Davi/` de todas as contas**. Nela, `Acervo\jogos\` soma os `Davi/jogos` de
+todas as contas, `Acervo\filmes\` soma os `Davi/filmes`, e assim por diante.
 
 ## 2. Peças necessárias
 
@@ -96,99 +104,171 @@ cfapi é nativa e entrega exatamente a experiência que você descreveu.
 
 ## 3. O modelo de união
 
-Cada arquivo local é mapeado para `(conta, itemId)`. A árvore local é a união
-das árvores remotas, a partir de uma pasta-base configurável (`Davi/`).
+A **raiz** da pasta local é a união das pastas `Davi/` de cada conta. A
+pasta-base é configurável por conta, e o que fica fora dela (ex.: `Josiane/`) é
+ignorado. Cada arquivo local aponta para `(conta, itemId)`.
 
 ```
 Conta A: Davi/jogos/snes/a.sfc          ┐
-Conta B: Davi/jogos/snes/b.sfc          ├─►  Acervo\jogos\snes\{a,b,c}.sfc
-Conta C: Davi/jogos/snes/c.sfc          ┘    Acervo\jogos\gba\x.gba
-Conta B: Davi/jogos/gba/x.gba
+Conta B: Davi/jogos/snes/b.sfc          ├─►  Acervo\jogos\snes\{a,b}.sfc
+Conta B: Davi/filmes/X (2001)/X.mkv     ├─►  Acervo\filmes\X (2001)\X.mkv
+Conta D: Davi/jogos/gba/x.gba           ┘    Acervo\jogos\gba\x.gba
+Conta D: Josiane/...                     ✗   (fora da pasta-base, ignorado)
 ```
 
-Regras a decidir:
+Cada programa aponta para a subpasta que lhe interessa: o RetroArch para
+`Acervo\jogos\<console>`, o Jellyfin para `filmes` e `séries`, e assim por
+diante. Ter outras pastas ao lado não atrapalha.
+
+Regras:
 
 1. **Pastas com o mesmo caminho** em contas diferentes são mescladas.
-2. **Arquivo com o mesmo caminho em duas contas:**
-   - mesmo tamanho e mesmo hash → mostrar só um (duplicata);
-   - diferentes → mostrar os dois, com sufixo (`a (conta B).sfc`), ou
-     prioridade por conta. Proposta: sufixo + aviso no log.
-3. **Arquivo novo criado localmente:** em que conta ele vai?
-   - Proposta: na conta que já "possui" a pasta-pai. Se a pasta existir em
-     várias contas, vai para a que tem **mais espaço livre**. Deve ser
-     configurável.
-4. **Mover entre pastas** cujo dono é outra conta = download + upload + delete.
-   Isso fica para depois.
+2. **Arquivo com o mesmo caminho em duas contas:** como as contas são
+   complementares, isso não deveria acontecer. Se acontecer, o app mostra os
+   dois com sufixo (`a (conta B).sfc`) e registra um aviso.
+3. **Arquivo novo criado localmente** (fase de escrita): vai para a conta que
+   já tem a pasta-pai. Se mais de uma tiver, vai para a de **mais espaço
+   livre**. Se nenhuma couber, o app recusa com erro claro. Como as contas
+   ficarão quase cheias, isso tem que ser checado antes do upload.
+4. **Mover entre contas** = download + upload + delete. Fica para depois.
+
+Escala: com centenas de milhares de itens, os placeholders **não** são criados
+todos de uma vez. A cfapi permite popular uma pasta só quando ela é aberta
+(callback `FETCH_PLACEHOLDERS`), e o índice SQLite responde isso
+instantaneamente.
 
 O índice (árvore unificada, mapeamento, `deltaLink` por conta, estado de cada
 arquivo) fica num **SQLite** local (`rusqlite`).
 
 ## 4. Arquitetura proposta (workspace Cargo)
 
+O núcleo é **portável** e só a camada de montagem depende do sistema
+operacional. Isso mantém aberta a porta para Linux sem custo agora (ver §6).
+
 ```
 acervo/
 ├─ crates/
-│  ├─ graph/     # cliente HTTP do Graph: auth, delta, download (Range), upload, retry/throttling
-│  ├─ index/     # SQLite: itens por conta, árvore unificada, regras de conflito/placement
-│  ├─ engine/    # orquestração: loop de delta por conta, fila de downloads/uploads, cache
-│  ├─ winsync/   # (Windows only) sync root + placeholders + callbacks via cloud-filter
+│  ├─ graph/     # [portável] cliente HTTP do Graph: auth, delta, download (Range), upload, retry/throttling
+│  ├─ index/     # [portável] SQLite: itens por conta, árvore unificada, conflitos, placement
+│  ├─ engine/    # [portável] loop de delta por conta, fila de downloads/uploads, cache
+│  ├─ winsync/   # [Windows] sync root + placeholders + callbacks via cloud-filter
 │  └─ app/       # binário: tray icon, config, CLI de administração
 └─ docs/
 ```
+
+Um eventual `fusemount/` (Linux, crate `fuser`) seria só mais uma camada sobre
+o mesmo `engine`.
 
 Bibliotecas candidatas: `tokio`, `reqwest` (rustls), `oauth2`, `keyring`,
 `rusqlite`, `serde`/`toml`, `tracing`, `cloud-filter`, `windows`, `tray-icon`.
 
 Interface: começar com **CLI + ícone na bandeja** (`acervo login`,
 `acervo status`, `acervo pin jogos/snes`). Uma janela de configurações
-(egui ou Tauri) só se fizer falta. Assim o app fica leve.
+(egui ou Tauri) só se fizer falta.
 
-## 5. RetroArch: o ponto mais importante
+## 5. RetroArch
 
-O **"Escanear diretório"** do RetroArch calcula o **CRC** de cada arquivo (ou
-lê o serial de CDs) para comparar com o banco de dados. Numa pasta de
-placeholders, isso **força o download de todos os jogos**, exatamente como
-aconteceria com o OneDrive oficial.
+Tudo fica na nuvem, então manter `jogos\` local está descartado.
 
-Opções, que podem ser combinadas:
+O **"Escanear diretório"** calcula o CRC de cada arquivo, o que baixaria a
+biblioteca inteira (terabytes). Esse modo **não pode ser usado** na pasta do
+Acervo. Mesmo assim, o app deve se proteger: limite de cache com remoção
+automática dos arquivos menos usados, para que um scan acidental não encha o
+disco.
 
-- **A. "Sempre manter neste dispositivo"** em `jogos\`: tudo fica local. É
-  simples, mas ocupa disco.
-- **B. "Escaneamento manual"** do RetroArch: ele casa pelo nome do arquivo e
-  **não lê o conteúdo**, então funciona com tudo na nuvem. O jogo só é baixado
-  quando você abre.
-- **C. (Ideia extra)** O Acervo **gera as playlists `.lpl`** diretamente,
-  usando o `crc32Hash` que o Graph já fornece, se estiver disponível em contas
-  pessoais, cruzado com os DATs da libretro. Isso daria um "scan por CRC" sem
-  baixar nada. Precisa de verificação na fase 1.
+Opções:
 
-Nos três casos, **abrir** um jogo funciona: o RetroArch lê o arquivo e o
-Windows hidrata sob demanda.
+- **B. Escaneamento manual** do RetroArch (casa pelo nome do arquivo e não lê
+  o conteúdo). Funciona já na fase 2. Os nomes precisam seguir o padrão
+  No-Intro/Redump para casar com as thumbnails.
+- **C. Playlists geradas pelo Acervo:** `acervo retroarch playlists` cruza os
+  metadados do índice (nome, tamanho e, se o Graph fornecer em contas pessoais,
+  o `crc32Hash`) com os DATs da libretro e escreve os `.lpl`. É o equivalente
+  ao "scan por CRC" sem baixar nada. A viabilidade depende do teste de hashes
+  na fase 1.
 
-## 6. Fases
+Ao **abrir** um jogo, o Windows hidrata o arquivo sob demanda. Para jogos
+grandes (PS2/PS3), a primeira abertura demora o tempo do download, e "Sempre
+manter neste dispositivo" serve para os que você joga com frequência.
+
+## 6. Servidor Ubuntu (Jellyfin, música)
+
+**Recomendação: no servidor, use rclone e não o Acervo, pelo menos por
+enquanto.**
+
+O que o Acervo resolve no Windows (integração com o Explorer, ícones,
+"liberar espaço", pin por arquivo) não tem valor num servidor sem tela. Lá só
+importa um diretório montado que o Jellyfin consiga ler, e o rclone já faz isso
+bem no Linux:
+
+- 4 remotes `onedrive` (um por conta);
+- 1 remote **`union`** com `upstreams = od1:Davi od2:Davi od3:Davi od4:Davi`,
+  que é exatamente o modelo da §3;
+- `rclone mount acervo: /mnt/acervo --read-only --vfs-cache-mode full
+  --vfs-cache-max-size <N>G --dir-cache-time 1h ...` como serviço systemd;
+- o container do Jellyfin recebe `/mnt/acervo` como volume (bind mount,
+  `:ro`). O mount precisa estar ativo **antes** do container subir.
+
+Cuidados no Jellyfin com a mídia na nuvem:
+- desligar **extração de imagens de capítulos** e **trickplay**, ou limitar os
+  dois a janelas de manutenção, porque ambos leem o arquivo inteiro;
+- **monitoramento em tempo real** não funciona sobre FUSE. Use scans
+  agendados;
+- preferir *direct play* na TV, porque um notebook velho transcodificando 4K
+  sofre;
+- o primeiro scan só lê cabeçalhos (ffprobe com leituras parciais), o que o
+  `--vfs-cache-mode full` atende sem baixar tudo.
+
+Música: o mesmo mount serve a um servidor tipo Navidrome (open source, com
+apps Subsonic para TV, PC e celular).
+
+Por que não fazer o Acervo multiplataforma desde já: seria reimplementar no
+Linux algo que já existe e funciona. Como o núcleo é portável (§4), um modo
+FUSE pode ser adicionado no futuro se o rclone incomodar.
+
+Pontos de atenção:
+- **Servidor como leitor:** monte o rclone **read-only**. Quem escreve no
+  acervo é o Windows (fase 4), então não há risco de duas ferramentas
+  disputarem escrita.
+- **Client ID:** registre um app no Entra também para o rclone (ou reuse o
+  mesmo, seguindo o passo a passo da documentação do rclone). O ID padrão do
+  rclone é compartilhado por todos os usuários e sofre mais throttling.
+- **Login sem navegador:** no Ubuntu Server, rode `rclone authorize "onedrive"`
+  numa máquina com navegador e cole o token no `rclone config` do servidor.
+
+Alternativa considerada e descartada: o Windows ler o acervo **pelo servidor**
+via SMB do mount do rclone. Dispensaria o app Windows, mas depende do notebook
+ligado, faz o download passar por ele e perde a integração com o Explorer.
+
+## 7. Fases (app Windows)
 
 | Fase | Entrega | Testável onde |
 |---|---|---|
 | **0. Spike de auth** | registro no Entra; `acervo login` para as 4 contas; listar `Davi/` de cada uma | Linux/Windows |
-| **1. Índice** | delta de todas as contas para o SQLite; árvore unificada; `acervo ls jogos/snes`; relatório de conflitos; verificar quais hashes vêm | Linux/Windows |
-| **2. Montagem só leitura (MVP)** | sync root + placeholders + hidratação sob demanda. **Aqui o RetroArch já funciona.** | Windows |
-| **3. Cache e pin** | pin/unpin, liberar espaço, limite de cache, status no Explorer, delta aplicado nos placeholders (arquivos novos/removidos na nuvem) | Windows |
-| **4. Escrita** | criar/renomear/apagar local → nuvem, política de destino, conflitos | Windows |
-| **5. Acabamento** | tray, iniciar com o Windows, logs, (opcional) gerador de playlists RetroArch | Windows |
+| **1. Índice** | delta de todas as contas para o SQLite, só dentro de `Davi/`; árvore unificada; `acervo ls jogos/snes`; relatório de colisões; **verificar quais hashes vêm** | Linux/Windows |
+| **2. Montagem só leitura (MVP)** | sync root, placeholders populados sob demanda e hidratação. **Aqui o RetroArch já funciona** (escaneamento manual). | Windows |
+| **3. Cache e pin** | limite de cache com remoção dos menos usados, pin/unpin, status no Explorer, delta aplicado nos placeholders | Windows |
+| **4. Escrita** | criar/renomear/apagar local → nuvem, placement por espaço livre | Windows |
+| **5. Acabamento** | tray, iniciar com o Windows, gerador de playlists RetroArch | Windows |
 
-Observação: as fases 0–1 (Graph + índice) são código portável. A cfapi só
-existe no Windows, então as fases 2+ precisam ser testadas na sua máquina. Daqui
-dá para compilar para `x86_64-pc-windows-*` e verificar que compila.
+Em paralelo, e independente: montar o servidor com rclone (§6).
 
-## 7. Perguntas em aberto
+As fases 0–1 são código portável. A cfapi só existe no Windows, então da fase 2
+em diante os testes acontecem na sua máquina. Daqui dá para garantir que
+compila para `x86_64-pc-windows-*`.
 
-1. **Precisa escrever** pelas pastas unificadas logo no início, ou só leitura
-   (consumir jogos/livros/filmes) já resolve no começo?
-2. Um mesmo arquivo pode existir em **mais de uma conta** (backup duplicado)?
-   Ou as contas são complementares?
-3. Para o RetroArch: tem disco para manter `jogos\` inteiro local (opção A), ou
-   prefere tudo na nuvem com escaneamento manual / playlists geradas (B/C)?
-4. Ordem de grandeza: quantos arquivos e quantos GB por conta?
-5. Só Windows mesmo, ou há interesse futuro em Linux/Steam Deck? Lá o
-   equivalente seria FUSE.
-6. Ponto de montagem e nome: `C:\Users\<você>\Acervo`?
+## 8. Decisões registradas
+
+- Começa só leitura, e a escrita vem na fase 4.
+- As contas são complementares, sem duplicatas.
+- Tudo na nuvem, nada de manter `jogos\` local.
+- Raiz do Acervo = união de `Davi/` de todas as contas.
+- App próprio só para Windows. O servidor Linux usa rclone, e o núcleo fica
+  portável.
+
+## 9. Perguntas em aberto
+
+1. Ponto de montagem e nome no Windows: `C:\Users\<você>\Acervo`?
+2. Qual o tamanho do limite de cache local (ex.: 50 GB)?
+3. Os nomes das ROMs seguem o padrão No-Intro/Redump? Isso influencia a
+   escolha entre escaneamento manual e playlists geradas.
