@@ -28,8 +28,11 @@ describe('AccountList', () => {
     await settle(fixture);
 
     expect(element.querySelectorAll('app-account-card')).toHaveLength(4);
-    expect(element.textContent).toContain('4 contas');
-    expect(element.textContent).toContain('2,3 TB de 3 TB usados');
+    const bar = element.querySelector('app-collection-bar');
+    expect(bar?.textContent).toContain('2,3 TB');
+    expect(bar?.textContent).toContain('de 3 TB');
+    expect(bar?.textContent).toContain('sem dados');
+    expect(element.textContent).toContain('Acesso expirado');
     expect(element.textContent).toContain('Entrar de novo');
   });
 

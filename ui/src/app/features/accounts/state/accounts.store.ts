@@ -22,17 +22,6 @@ export class AccountsStore {
   });
   public readonly isLoggingIn = this.loggingIn.asReadonly();
 
-  /** Espaço somado das contas que responderam. */
-  public readonly totals = computed(() => {
-    let used = 0;
-    let total = 0;
-    for (const account of this.accounts()) {
-      used += account.quota?.used ?? 0;
-      total += account.quota?.total ?? 0;
-    }
-    return { used, total, count: this.accounts().length };
-  });
-
   public readonly needingLogin = computed(() =>
     this.accounts().filter((account) => account.status.kind === 'needsLogin'),
   );

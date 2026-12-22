@@ -20,12 +20,10 @@ describe('AccountsStore', () => {
     await vi.waitFor(() => expect(store.hasLoaded()).toBe(true));
   }
 
-  it('soma o espaço só das contas que responderam', async () => {
+  it('aponta as contas que precisam entrar de novo', async () => {
     await loaded();
 
-    const totals = store.totals();
-    expect(totals.count).toBe(4);
-    expect(totals.total).toBe(3 * 1024 ** 4);
+    expect(store.accounts()).toHaveLength(4);
     expect(store.needingLogin().map((account) => account.id)).toEqual(['a4']);
   });
 

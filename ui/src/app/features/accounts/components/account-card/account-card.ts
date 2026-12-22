@@ -12,8 +12,13 @@ import type { AccountSummary } from '../../../../core/ipc/bindings/AccountSummar
       <div class="card-body gap-4">
         <header class="flex items-start justify-between gap-3">
           <div class="min-w-0">
-            <h2 class="truncate text-base font-medium" [title]="account().email">
-              {{ account().email }}
+            <h2 class="flex items-center gap-2 text-base font-medium" [title]="account().email">
+              <span
+                class="size-2.5 shrink-0 rounded-sm"
+                [class]="swatch()"
+                aria-hidden="true"
+              ></span>
+              <span class="truncate">{{ account().email }}</span>
             </h2>
             <p class="text-muted truncate text-sm">
               {{ account().displayName ?? 'Conta pessoal' }} · pasta
@@ -22,7 +27,7 @@ import type { AccountSummary } from '../../../../core/ipc/bindings/AccountSummar
           </div>
           @switch (account().status.kind) {
             @case ('needsLogin') {
-              <span class="badge badge-warning badge-soft shrink-0">Entrar de novo</span>
+              <span class="badge badge-warning badge-soft shrink-0">Acesso expirado</span>
             }
             @case ('unavailable') {
               <span class="badge badge-error badge-soft shrink-0">Indisponível</span>
@@ -41,8 +46,10 @@ import type { AccountSummary } from '../../../../core/ipc/bindings/AccountSummar
               [attr.aria-label]="'Espaço usado em ' + account().email"
             ></progress>
             <p class="mt-1 flex justify-between text-sm">
-              <span class="figure">{{ quota.used | bytes }} de {{ quota.total | bytes }}</span>
-              <span class="figure text-muted">{{ quota.remaining | bytes }} livres</span>
+              <span class="tabular-nums"
+                >{{ quota.used | bytes }} de {{ quota.total | bytes }}</span
+              >
+              <span class="text-muted tabular-nums">{{ quota.remaining | bytes }} livres</span>
             </p>
           </div>
         } @else if (status(); as text) {
@@ -63,7 +70,11 @@ import type { AccountSummary } from '../../../../core/ipc/bindings/AccountSummar
               </button>
             }
           </div>
-          <button type="button" class="btn btn-ghost btn-sm text-error" (click)="disconnect.emit()">
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm text-secondary-ink transition-colors hover:text-error"
+            (click)="disconnect.emit()"
+          >
             <svg lucideUnlink></svg>
             Desconectar
           </button>
@@ -74,6 +85,8 @@ import type { AccountSummary } from '../../../../core/ipc/bindings/AccountSummar
 })
 export class AccountCard {
   public readonly account = input.required<AccountSummary>();
+  /** Classe de cor da conta, a mesma da barra do acervo. */
+  public readonly swatch = input('bg-base-content/80');
   public readonly browse = output();
   public readonly reconnect = output();
   public readonly disconnect = output();

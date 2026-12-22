@@ -53,18 +53,12 @@
     </p>
   </section>
 } @else if (store.accounts().length > 0) {
-  @let totals = store.totals();
-  <p class="text-secondary-ink mt-8 text-sm">
-    {{ totals.count }} {{ totals.count === 1 ? 'conta' : 'contas' }}
-    @if (totals.total > 0) {
-      · <span class="figure">{{ totals.used | bytes }}</span> de
-      <span class="figure">{{ totals.total | bytes }}</span> usados
-    }
-  </p>
-  <div class="mt-3 grid gap-4 md:grid-cols-2">
-    @for (account of store.accounts(); track account.id) {
+  <app-collection-bar class="mt-8 block" [accounts]="store.accounts()" />
+  <div class="mt-4 grid gap-4 md:grid-cols-2">
+    @for (account of store.accounts(); track account.id; let index = $index) {
       <app-account-card
         [account]="account"
+        [swatch]="swatchFor(index)"
         (browse)="browse(account)"
         (reconnect)="addAccount()"
         (disconnect)="disconnect(account)"

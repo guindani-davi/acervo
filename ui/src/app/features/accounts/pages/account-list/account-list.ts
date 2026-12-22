@@ -1,17 +1,18 @@
 import { Component, inject, signal } from '@angular/core';
 import { Router } from '@angular/router';
 import { LucidePlus } from '@lucide/angular';
-import { BytesPipe } from '../../../../core/formatting/bytes.pipe';
 import type { AccountSummary } from '../../../../core/ipc/bindings/AccountSummary';
 import { errorMessageOf } from '../../../../core/ipc/ipc-error';
 import { ConfirmService } from '../../../../ui/confirm-dialog/confirm.service';
 import { AccountCard } from '../../components/account-card/account-card';
+import { swatchFor } from '../../components/account-swatch';
+import { CollectionBar } from '../../components/collection-bar/collection-bar';
 import { AccountsStore } from '../../state/accounts.store';
 
 /** Contas: as contas do OneDrive que formam o acervo. */
 @Component({
   selector: 'app-account-list',
-  imports: [AccountCard, BytesPipe, LucidePlus],
+  imports: [AccountCard, CollectionBar, LucidePlus],
   templateUrl: './account-list.html',
 })
 export class AccountList {
@@ -21,6 +22,7 @@ export class AccountList {
 
   protected readonly actionError = signal<string | null>(null);
   protected readonly notice = signal<string | null>(null);
+  protected readonly swatchFor = swatchFor;
 
   public constructor() {
     // O store vive enquanto a feature estiver carregada: ao voltar para a tela, consulta de novo.
