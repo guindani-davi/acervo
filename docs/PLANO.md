@@ -380,9 +380,9 @@ exigiria listar centenas de milhares de itens a cada visita.
 
 | Fase | Entrega | Testável onde |
 |---|---|---|
-| **0. Base + auth** ✔ (falta testar o login com as contas reais) | registro no Entra; esqueleto Tauri + Angular (DaisyUI, temas, lateral); tela **Contas** com login das 4 contas; listar `Acervo/` de cada uma | Linux/Windows |
-| **1. Índice** ✔ (falta rodar com as contas reais e ver quais hashes vêm) | delta de todas as contas para o SQLite, só dentro de `Acervo/`; árvore unificada; telas **Início**, **Explorar** (navegar/buscar) e **Colisões**; **verificar quais hashes vêm** | Linux/Windows |
-| **2. Montagem só leitura (MVP)** ✔ (falta testar no Windows) | sync root, placeholders populados sob demanda e **hidratação parcial por intervalo**. **Aqui o RetroArch já funciona** (escaneamento manual). Tela **Atividade**. Medir quanto RetroArch/Eden leem. | Windows |
+| **0. Base + auth** ✔ | registro no Entra; esqueleto Tauri + Angular (DaisyUI, temas, lateral); tela **Contas** com login das 4 contas; listar `Acervo/` de cada uma | Linux/Windows |
+| **1. Índice** ✔ (falta ver quais hashes vêm: `acervo-cli stats`) | delta de todas as contas para o SQLite, só dentro de `Acervo/`; árvore unificada; telas **Início**, **Explorar** (navegar/buscar) e **Colisões**; **verificar quais hashes vêm** | Linux/Windows |
+| **2. Montagem só leitura (MVP)** ✔ no Windows: pastas aparecem e um `.zip` abre pelo Explorer (falta RetroArch e Eden, e medir quanto leem) | sync root, placeholders populados sob demanda e **hidratação parcial por intervalo**. **Aqui o RetroArch já funciona** (escaneamento manual). Tela **Atividade**. Medir quanto RetroArch/Eden leem. | Windows |
 | **3. Cache e pin** | limite de cache configurável na tela Configurações (50 GB padrão), ações de fixar/liberar no Explorar, com remoção dos menos usados, pin/unpin, status no Explorer, delta aplicado nos placeholders | Windows |
 | **4. Escrita** | criar/renomear/apagar local → nuvem, placement por espaço livre | Windows |
 | **5. Acabamento** | iniciar com o Windows, instalador, passes do unslop | Windows |

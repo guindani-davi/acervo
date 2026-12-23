@@ -1,0 +1,71 @@
+# Acervo
+
+Cliente desktop em Rust para Windows que junta as pastas `Acervo/` de 4 contas pessoais do
+OneDrive numa pasta só, `%USERPROFILE%\Acervo`, com arquivos baixados sob demanda (Cloud Files
+API, a mesma do OneDrive oficial). Serve principalmente o RetroArch e o Eden (emuladores); filmes,
+séries e música ficam num servidor Ubuntu com rclone, fora deste app.
+
+O plano completo, com as decisões e o porquê de cada uma, está em `docs/PLANO.md`. Leia antes de
+mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam os dados.
+
+## Como trabalhar com o usuário
+
+- Responder sempre em português (pt-BR), em texto corrido e direto. Textos da interface também em
+  português; rotas, nomes de código e commits técnicos podem misturar.
+- Mensagens de commit em português.
+- O e-mail e os dados das contas do usuário são privados: não mandar para serviços externos.
+- Tokens nunca vão para arquivo em texto: ficam no Gerenciador de Credenciais (crate `keyring`).
+  O client ID do Entra (`9ec75fb5-4687-415d-aa2f-93dac06da223`) não é segredo e está no código.
+- A interface segue os padrões do repositório `guindani-davi/financeiro` (Angular, DaisyUI) e
+  passa pela skill **unslop**. Mudanças visuais: propor e esperar aprovação antes de aplicar.
+
+## Estado atual
+
+- Fases 0, 1 e 2 prontas (tabela na seção 7 do plano). Confirmado no Windows do usuário: login das
+  contas, sincronização do índice, pastas aparecendo no Explorer e um `.zip` abrindo com download
+  parcial.
+- Falta na fase 2: testar RetroArch (escaneamento manual) e Eden pela pasta, e medir na tela
+  Atividade quanto cada um baixa. `acervo-cli stats` mostra quais hashes o OneDrive manda.
+- Próxima: fase 3 (limite de cache de 50 GB configurável, fixar/liberar, delta aplicado nos
+  placeholders, incluindo apagar/renomear o que mudou na nuvem).
+
+## Estrutura
+
+- `crates/graph`: OAuth (PKCE + loopback) e Microsoft Graph (delta, download por trecho).
+- `crates/engine`: contas, índice SQLite, sincronização, backend da pasta, atividade, config.
+- `crates/mount`: a pasta no Explorer (crate `cloud-filter`). Código real só em `#[cfg(windows)]`.
+- `crates/cli`: `acervo-cli` (`sync`, `tree`, `find`, `collisions`, `stats`, `mount`, `unmount`).
+- `app`: Tauri 2 (comandos, bandeja, eventos). `ui`: Angular 22 zoneless + DaisyUI 5, com APIs
+  falsas que deixam a interface abrir no navegador (`npm run dev:ui`).
+- Tipos Rust → TypeScript gerados por `ts-rs` ao rodar `cargo test` (em
+  `ui/src/app/core/ipc/bindings/`); o CI falha se estiverem desatualizados.
+
+## Comandos
+
+- `npm run dev`: app completo. `npm test`: testes Rust e da interface.
+- `cargo clippy --workspace --all-targets -- -D warnings` e `npm run format:check` antes de
+  commitar. Em Linux, `cargo clippy -p mount --target x86_64-pc-windows-msvc` checa o código do
+  Windows.
+- Log do app: `%LOCALAPPDATA%\Acervo\data\acervo.log` (recomeça a cada abertura). Config e
+  contas: `%APPDATA%\Acervo\config\config.toml`. Índice: `%LOCALAPPDATA%\Acervo\data\index.sqlite3`.
+- Para desfazer a pasta no Windows: sair do app pela bandeja e rodar `acervo-cli unmount`.
+
+## Armadilhas já encontradas (não repetir)
+
+- O Windows pede o conteúdo de cada pasta uma vez e guarda a resposta. Responder vazio antes do
+  índice ficar pronto deixa a pasta vazia para sempre: a listagem falha enquanto nenhuma conta
+  sincronizou, e depois de cada sincronização as pastas abertas são reativadas
+  (`CF_UPDATE_FLAG_ENABLE_ON_DEMAND_POPULATION`, ver `mount::windows::refresh`).
+- Placeholder de pasta sem identificador (blob vazio) faz o Explorer mostrar "A operação de nuvem
+  é inválida". Pastas usam `FOLDER_BLOB`.
+- `GET /me/drive/items/{id}` com `$select` não devolve `@microsoft.graph.downloadUrl` no OneDrive
+  pessoal. Pedir o item sem `$select`.
+- O Windows repete leituras com falha várias vezes por segundo: o log de falha é limitado a uma
+  linha por arquivo por minuto.
+- Abrir um `.zip` lê primeiro o fim do arquivo (o índice do zip): trechos de poucos KB na Atividade
+  são esperados.
+- Escrita (`write_at`) precisa de offset alinhado em 4 KiB e tamanho múltiplo de 4 KiB, exceto no
+  fim do arquivo (`mount::align`).
+- Notas de comportamento da Cloud Files API, testadas pelos autores da `cloud-filter`, estão no
+  repositório `ho-229/cloud-filter-rs` (`tests/behavior/lifecycle.md` e
+  `examples/cloud-mirror/DESIGN.md`).
