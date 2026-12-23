@@ -297,10 +297,16 @@ PS2), o RetroArch extrai o jogo para uma pasta temporária antes de rodar. O
 primeiro uso de um jogo grande custa o download mais a extração.
 
 **Medido na fase 2 (23/12/2026):** o escaneamento manual de
-`Jogos\retroarch\roms\game boy` gerou a playlist apontando para o Acervo.
-Abrir o Pokemon Yellow (`.zip` de 495 KB, liberado antes do teste) baixou o
-zip inteiro, como esperado: o RetroArch lê o zip todo para descompactar a ROM
-na memória. O jogo carregou (CRC conferido no log do RetroArch).
+`Jogos\retroarch\roms\game boy` gerou a playlist apontando para o Acervo. A
+opção de olhar dentro dos compactados estava ligada (o caminho termina em
+`.zip#...gb`), o que só lê o índice do zip, no fim do arquivo. Abrir o Pokemon
+Yellow (`.zip` de 495 KB, liberado antes do teste) baixou o arquivo e o jogo
+carregou (CRC conferido no log do RetroArch). Como o read-ahead é de 4 MB, um
+arquivo desse tamanho vem inteiro de qualquer jeito.
+
+O fluxo desejado já é este: o escaneamento manual lista os jogos sem baixar, e
+o jogo só é baixado quando é aberto. Falta medir o escaneamento manual com as
+ROMs liberadas e com `.7z`.
 
 **Saves dentro do Acervo:** com `savefiles_in_content_dir = "true"` (e
 `savestates_in_content_dir`), o RetroArch grava o `.srm` ao lado da ROM, ou
@@ -317,17 +323,66 @@ cabeçalho de cada arquivo.
 
 **Medido na fase 2 (23/12/2026), Eden v0.2.1:** o Eden **não lista `.nsz`**
 (NSP comprimido). Com `Jogos\switch\roms` como diretório de jogos (busca em
-subpastas ligada), ele mostrou só um `.nsp` que alguém descomprimiu localmente
-dentro do Acervo, e não pediu nenhum byte dos 81 GB de `.nsz`. Ou seja, o
-escaneamento é barato porque ignora tudo, e nenhum jogo da nuvem abre no Eden
-como está. O custo de ler o cabeçalho de um `.nsp`/`.xci` sob demanda continua
-sem medir. Caminhos possíveis, a decidir:
+subpastas ligada, configuração mantida), ele mostrou só o `.nsp` que o usuário
+descomprimiu localmente dentro do Acervo, e não pediu nenhum byte dos 81 GB de
+`.nsz`.
 
-- guardar os jogos de Switch na nuvem como `.nsp`/`.xci` (ocupa mais espaço no
-  OneDrive);
-- descomprimir sob demanda para uma pasta local fora do Acervo, só os jogos em
-  uso;
-- trocar por um emulador que abra `.nsz`.
+**Suporte a NSZ no Eden:** entrou no `master` em 26/10/2026 (PR #4552, "Support
+block-compressed NSZ and XCZ"), depois da v0.2.1 (01/06/2026, a estável mais
+recente). Só existe nas builds nightly. Ele aceita apenas NSZ **em blocos**
+(`nsz -B`): o NSZ *solid* fica fora da lista de jogos e só pode ser instalado
+na NAND. O `.nsz` conferido (Let's Go Pikachu, sem `NCZBLOCK` depois das
+seções) é **solid**, e os outros provavelmente também (mesma origem). Ryujinx/Ryubing não leem NSZ; o Citron não está
+claro.
+
+NSZ em blocos combina com a hidratação parcial, porque dá para descomprimir um
+trecho sem ler o arquivo todo. O solid exige ler tudo desde o começo.
+
+**Decisão (23/12/2026):** enquanto o Eden estável não ler NSZ, a nuvem guarda
+só `.nsz`. Para jogar, o usuário descomprime para `.nsp` ao lado do `.nsz`,
+dentro do Acervo, e esse `.nsp` fica só local. Consequências:
+
+- fase 3: o delta e a remoção por limite de cache nunca apagam nem sobrescrevem
+  arquivos locais que não são placeholders;
+- fase 4: a escrita tem uma lista de ignorados (começando por `*.nsp`) que nunca
+  sobe para a nuvem.
+
+Alternativa ainda aberta: recomprimir a biblioteca em blocos (`nsz -B`) e usar
+o Eden nightly (ou a próxima estável), o que dispensa o `.nsp` local.
+
+**Leitura de cabeçalho (investigado em 23/12/2026):** ler 4 KB do início de um
+arquivo liberado faz o Windows pedir o **arquivo inteiro** como "necessário"
+(`.nsz` de 1,3 GB, `.7z` de 193 MB), e a leitura só volta quando tudo chega
+(uns 35 s para 1,3 GB, cerca de 37 MB/s). A hidratação parcial, que é a base de
+§5.1, não está acontecendo para leituras de programas comuns. O que já se sabe:
+
+- a política `PARTIAL` não é suportada pelo Windows (aviso na documentação de
+  `CF_HYDRATION_POLICY_PRIMARY`) e age como a `FULL`. O registro passou para
+  `PROGRESSIVE`, mas o pedido continuou sendo o arquivo inteiro;
+- entregar só um pedaço e encerrar o atendimento não funciona: o Windows espera
+  o resto do mesmo pedido até o tempo-limite de 60 s;
+- tanto faz abrir com cache, sem cache ou com acesso aleatório;
+- **causa confirmada: o Windows Defender.** O escaneamento em tempo real lê o
+  arquivo inteiro ao abrir, no processo de quem abriu (por isso o log mostra o
+  programa, e não o `MsMpEng`). Com `C:\Users\Davi\Acervo` excluído do Defender
+  (teste temporário, já desfeito), a leitura de 4 KB voltou em 1,4 s, o
+  cabeçalho do `.nsz` em 0,55 s e o `.7z` em 2,2 s. Cada um baixou 1 a 2 MB, e o
+  resto foi cancelado quando o arquivo foi fechado (comportamento da
+  `PROGRESSIVE`). Sem a exclusão, a mesma leitura no `.7z` voltou a baixar os
+  193 MB.
+
+**Decisão (23/12/2026):** a pasta `C:\Users\Davi\Acervo` fica excluída do
+Defender (`Add-MpPreference -ExclusionPath`, aplicado). Com isso, uma leitura
+de 4 KB vira um pedido de 4096 bytes, e o app baixa o read-ahead (uns 3 MB) e
+para quando o arquivo fecha. O custo: os arquivos da pasta não são escaneados
+ao abrir. Alternativas consideradas: excluir só `retroarch.exe` e `eden.exe`
+(o resto continuaria baixando arquivos inteiros) ou não excluir nada (cada
+arquivo aberto vem inteiro). O instalador da fase 5 precisa orientar ou fazer
+essa exclusão.
+
+O log do app agora tem uma linha "trecho baixado" por pedido (processo, início,
+bytes, tamanho pedido, tempo do link, do primeiro byte e total): é a forma
+confiável de medir quanto cada programa baixa.
 
 ## 6. Servidor Ubuntu (Jellyfin, música)
 

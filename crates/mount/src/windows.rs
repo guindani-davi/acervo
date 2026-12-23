@@ -59,12 +59,38 @@ fn same_path(a: &Path, b: &Path) -> bool {
     normalize(a) == normalize(b)
 }
 
+/// Política de hidratação. A `Partial` não é suportada pelo Windows (a documentação de
+/// `CF_HYDRATION_POLICY_PRIMARY` avisa) e na prática age como a `Full`: ler 1 byte baixa o
+/// arquivo inteiro. Na `Progressive` a leitura termina assim que o trecho pedido chega, e o resto
+/// só é baixado enquanto o arquivo continua aberto.
+const HYDRATION: HydrationType = HydrationType::Progressive;
+
+fn sync_root_info(options: &MountOptions) -> Result<SyncRootInfo, MountError> {
+    SyncRootInfo::default()
+        .with_display_name(&options.display_name)
+        .with_hydration_type(HYDRATION)
+        .with_hydration_policy(HydrationPolicy::AutoDehydrationAllowed)
+        .with_population_type(PopulationType::Full)
+        .with_allow_pinning(true)
+        .with_icon(&options.icon)
+        .with_version(&options.version)
+        .with_path(&options.path)
+        .map_err(windows_error)
+}
+
 fn register(options: &MountOptions, id: &SyncRootId) -> Result<(), MountError> {
     if id.is_registered().map_err(windows_error)? {
-        let registered = id.info().map_err(windows_error)?.path();
-        if same_path(&registered, &options.path) {
+        let registered = id.info().map_err(windows_error)?;
+        if same_path(&registered.path(), &options.path) {
+            if registered.hydration_type() != HYDRATION {
+                // Registro de uma versão anterior: atualiza no lugar, sem desfazer a pasta.
+                tracing::info!(antes = ?registered.hydration_type(), depois = ?HYDRATION, "política de hidratação atualizada");
+                id.register(sync_root_info(options)?)
+                    .map_err(windows_error)?;
+            }
             return Ok(());
         }
+        let registered = registered.path();
         // A pasta mudou de lugar na configuração: desfaz o registro antigo.
         tracing::info!(antes = %registered.display(), depois = %options.path.display(), "pasta do Acervo mudou de lugar");
         id.unregister().map_err(windows_error)?;
@@ -82,17 +108,7 @@ fn register(options: &MountOptions, id: &SyncRootId) -> Result<(), MountError> {
         std::fs::create_dir_all(&options.path).map_err(windows_error)?;
     }
 
-    let info = SyncRootInfo::default()
-        .with_display_name(&options.display_name)
-        .with_hydration_type(HydrationType::Partial)
-        .with_hydration_policy(HydrationPolicy::AutoDehydrationAllowed)
-        .with_population_type(PopulationType::Full)
-        .with_allow_pinning(true)
-        .with_icon(&options.icon)
-        .with_version(&options.version)
-        .with_path(&options.path)
-        .map_err(windows_error)?;
-    id.register(info).map_err(windows_error)
+    id.register(sync_root_info(options)?).map_err(windows_error)
 }
 
 pub(crate) fn unregister(path: &Path) -> Result<(), MountError> {
@@ -359,8 +375,9 @@ impl SyncFilter for AcervoFilter {
             .read(&read, &mut |data| writer.write(data))
             .and_then(|()| writer.finish().map(drop));
         result.map_err(|error| {
-            // O Windows repete a leitura várias vezes por segundo: uma linha por arquivo e minuto.
-            if self.should_log(&read.path) {
+            // Cancelada = o programa fechou o arquivo; não é falha. O Windows repete leituras com
+            // falha várias vezes por segundo: uma linha por arquivo e minuto.
+            if !matches!(error, BackendError::Cancelled) && self.should_log(&read.path) {
                 tracing::warn!(arquivo = %read.path, %error, "leitura falhou");
             }
             cloud_error(error)

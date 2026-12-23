@@ -128,8 +128,10 @@ impl LibraryBackend {
         if expected == 0 {
             return Ok(());
         }
+        let started = Instant::now();
         for attempt in 0..2 {
             let (url, size) = self.link(account, item, attempt > 0).await?;
+            let link_ms = started.elapsed().as_millis();
             if size != request.file_size {
                 // O arquivo mudou desde que o placeholder foi criado.
                 return Err(BackendError::Changed);
@@ -144,7 +146,9 @@ impl LibraryBackend {
                 Err(GraphError::DownloadExpired) if attempt == 0 => continue,
                 Err(error) => return Err(graph_error(error)),
             };
+            let first_byte_ms = started.elapsed().as_millis();
             let mut received = 0u64;
+            let mut cancelled = false;
             while let Some(chunk) = response
                 .chunk()
                 .await
@@ -152,17 +156,45 @@ impl LibraryBackend {
             {
                 let take = chunk.len().min((expected - received) as usize);
                 received += take as u64;
-                on_bytes(&chunk[..take], received)?;
+                match on_bytes(&chunk[..take], received) {
+                    // Normal na hidratação progressiva: o programa já leu o que queria e fechou o
+                    // arquivo, e o Windows dispensa o resto do pedido.
+                    Err(BackendError::Cancelled) => {
+                        cancelled = true;
+                        break;
+                    }
+                    other => other?,
+                }
                 if received == expected {
                     break;
                 }
             }
-            if received < expected {
+            if !cancelled && received < expected {
                 return Err(BackendError::Network(
                     "a conexão caiu no meio do download".into(),
                 ));
             }
-            return Ok(());
+            tracing::info!(
+                arquivo = %request.path,
+                processo = request.process.as_deref().unwrap_or("?"),
+                inicio = request.range.start,
+                bytes = received,
+                pedido = request.required.end - request.required.start,
+                link_ms,
+                primeiro_byte_ms = first_byte_ms,
+                total_ms = started.elapsed().as_millis(),
+                "{}",
+                if cancelled {
+                    "trecho interrompido (arquivo fechado)"
+                } else {
+                    "trecho baixado"
+                }
+            );
+            return if cancelled {
+                Err(BackendError::Cancelled)
+            } else {
+                Ok(())
+            };
         }
         Err(BackendError::Network(
             "o link de download venceu duas vezes".into(),
@@ -263,8 +295,12 @@ impl Backend for LibraryBackend {
                 Ok(())
             },
         ));
-        self.activity
-            .finish(id, result.as_ref().err().map(ToString::to_string));
+        // Cancelada não é erro: o programa fechou o arquivo antes do fim do pedido.
+        let error = match &result {
+            Err(BackendError::Cancelled) | Ok(()) => None,
+            Err(error) => Some(error.to_string()),
+        };
+        self.activity.finish(id, error);
         result
     }
 }

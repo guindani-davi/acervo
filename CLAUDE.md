@@ -22,11 +22,11 @@ mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam
 ## Estado atual
 
 - Fases 0, 1 e 2 prontas (tabela na seção 7 do plano). Confirmado no Windows do usuário: login das
-  contas, sincronização do índice, pastas aparecendo no Explorer e um `.zip` abrindo com download
-  parcial.
-- RetroArch testado pela pasta (escaneamento manual e um jogo rodando). O Eden não lista `.nsz`,
-  então nenhum jogo de Switch da nuvem abre nele como está: decisão pendente em `docs/PLANO.md`
-  §5.4. `acervo-cli stats` mostra quais hashes o OneDrive manda.
+  contas, sincronização do índice, pastas aparecendo no Explorer e arquivos abrindo sob demanda.
+  O download parcial só acontece com a pasta fora do Defender; neste Windows ela já está excluída.
+- RetroArch testado pela pasta (escaneamento manual e um jogo rodando). O Eden estável não lê `.nsz`:
+  a nuvem fica só com `.nsz` e o `.nsp` descomprimido fica só local, ignorado pelo app
+  (`docs/PLANO.md` §5.4). `acervo-cli stats` mostra quais hashes o OneDrive manda.
 - Próxima: fase 3 (limite de cache de 50 GB configurável, fixar/liberar, delta aplicado nos
   placeholders, incluindo apagar/renomear o que mudou na nuvem).
 
@@ -72,8 +72,15 @@ mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam
   sobrescritos pelo delta da fase 3.
 - O Windows não libera espaço na hora com `attrib +U`. Para testar download do zero, liberar com
   `CfDehydratePlaceholder` (handle aberto com escrita, offset 0, tamanho -1).
-- A tela Atividade fica só na memória e leituras com sucesso não vão para o log. Para medir quanto
-  um programa baixou, comparar o tamanho no disco (`GetCompressedFileSizeW`) antes e depois.
+- A tela Atividade fica só na memória e leituras com sucesso não vão para o log. Não medir download
+  pelo tamanho no disco: depois do primeiro trecho, `GetCompressedFileSizeW` e
+  `CfGetPlaceholderRangeInfo` (ONDISK) informam o arquivo inteiro. O contador de rede do processo
+  também não é confiável. Usar as linhas "trecho baixado" do log (ou a tela Atividade).
+- O Windows Defender lê o arquivo inteiro ao abrir, e isso faz o Windows pedir o arquivo todo como
+  "necessário": sem exclusão no Defender, não existe download parcial. Com exclusão, a
+  `PROGRESSIVE` libera a leitura com 1 a 2 MB e cancela o resto ao fechar (cancelamento é normal,
+  não é falha). `PARTIAL` não é suportada pelo Windows. Encerrar o atendimento antes do fim do
+  pedido não adianta: o Windows espera até o tempo-limite de 60 s. Detalhes em `docs/PLANO.md` §5.4.
 - Neste Windows o `cargo` não está no PATH de shells antigos: prefixar `C:\Users\Davi\.cargo\bin`.
 - Notas de comportamento da Cloud Files API, testadas pelos autores da `cloud-filter`, estão no
   repositório `ho-229/cloud-filter-rs` (`tests/behavior/lifecycle.md` e
