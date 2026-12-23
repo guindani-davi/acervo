@@ -33,6 +33,47 @@ struct MountState {
     handle: Option<mount::MountHandle>,
 }
 
+/// Repassa os avisos e, quando o índice muda, faz o Windows pedir de novo o conteúdo das pastas
+/// já abertas (senão os itens novos não aparecem nelas).
+struct RefreshMount {
+    inner: Arc<dyn SyncObserver>,
+    mount: Arc<Mutex<MountState>>,
+    /// Uma passada por vez: os avisos chegam em rajada durante uma sincronização longa.
+    running: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SyncObserver for RefreshMount {
+    fn status_changed(&self, status: &crate::dto::SyncStatus) {
+        self.inner.status_changed(status);
+    }
+
+    fn library_changed(&self) {
+        self.inner.library_changed();
+        use std::sync::atomic::Ordering;
+        if self.running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mount = self.mount.clone();
+        let running = self.running.clone();
+        // Percorre as pastas no disco: fora das threads do runtime.
+        std::thread::spawn(move || {
+            if let Some(handle) = &mount.lock().expect("lock").handle {
+                let refreshed = handle.refresh();
+                tracing::debug!(pastas = refreshed, "pastas do Explorer reativadas");
+            }
+            running.store(false, Ordering::Release);
+        });
+    }
+
+    fn activity_changed(&self) {
+        self.inner.activity_changed();
+    }
+
+    fn mount_changed(&self, status: &MountStatus) {
+        self.inner.mount_changed(status);
+    }
+}
+
 impl Engine {
     /// Os serviços reais: configuração e índice nas pastas do sistema, tokens no cofre.
     pub fn for_system(paths: &AppPaths, observer: Arc<dyn SyncObserver>) -> Result<Self> {
@@ -55,12 +96,19 @@ impl Engine {
         observer: Arc<dyn SyncObserver>,
         default_mount_dir: PathBuf,
     ) -> Self {
+        let mount = Arc::new(Mutex::new(MountState {
+            status: MountStatus::Off,
+            handle: None,
+        }));
+        // Toda mudança no índice também reativa as pastas já abertas no Explorer.
+        let observer: Arc<dyn SyncObserver> = Arc::new(RefreshMount {
+            inner: observer,
+            mount: mount.clone(),
+            running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
         Self {
             activity: Arc::new(ActivityLog::new(observer.clone())),
-            mount: Arc::new(Mutex::new(MountState {
-                status: MountStatus::Off,
-                handle: None,
-            })),
+            mount,
             default_mount_dir,
             library: Arc::new(Library::new(index.clone(), config.clone())),
             sync: Arc::new(SyncService::new(

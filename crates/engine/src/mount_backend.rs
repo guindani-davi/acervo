@@ -175,19 +175,30 @@ impl Backend for LibraryBackend {
             .into_iter()
             .map(|record| record.id)
             .collect();
-        // O Windows só pede o conteúdo de cada pasta uma vez. Enquanto a primeira sincronização de
-        // uma conta não termina, a listagem falha (o Explorer mostra erro e tenta de novo depois)
-        // em vez de deixar a pasta marcada como vazia.
+        // O Windows guarda a resposta de cada pasta. Enquanto o índice não tem nada que preste
+        // (nenhuma conta sincronizada, ou a primeira sincronização de alguma ainda no meio), a
+        // listagem falha: o Explorer mostra um erro e pergunta de novo depois, em vez de guardar
+        // a pasta como vazia.
+        let mut any_ready = false;
         for account in &known {
             let state = self
                 .index
                 .sync_state(account)
                 .map_err(|error| BackendError::Other(error.to_string()))?;
-            if state.is_some_and(|state| state.last_sync_at.is_none()) {
-                return Err(BackendError::Network(
-                    "o índice ainda está sendo montado; tente de novo em alguns minutos".into(),
-                ));
+            match state {
+                Some(state) if state.last_sync_at.is_none() => {
+                    return Err(BackendError::Network(
+                        "o índice ainda está sendo montado; tente de novo em alguns minutos".into(),
+                    ));
+                }
+                Some(_) => any_ready = true,
+                None => {}
             }
+        }
+        if !any_ready {
+            return Err(BackendError::Network(
+                "nenhuma conta sincronizada ainda; conecte as contas no Acervo".into(),
+            ));
         }
         let rows = self
             .index
@@ -499,6 +510,19 @@ mod tests {
             .index
             .reset_account("B", "b0", DeltaScope::Folder)
             .unwrap();
+        let backend = h.backend.clone();
+        let result = tokio::task::spawn_blocking(move || backend.list(""))
+            .await
+            .unwrap();
+
+        assert!(matches!(result, Err(BackendError::Network(_))));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn listing_waits_for_some_account_to_sync() {
+        let h = harness().await;
+        h.backend.index.remove_account("A").unwrap();
+        h.backend.index.remove_account("B").unwrap();
         let backend = h.backend.clone();
         let result = tokio::task::spawn_blocking(move || backend.list(""))
             .await

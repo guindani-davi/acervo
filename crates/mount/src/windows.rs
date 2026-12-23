@@ -8,6 +8,7 @@ use std::thread::JoinHandle;
 use cloud_filter::error::{CResult, CloudErrorKind};
 use cloud_filter::filter::{Request, SyncFilter, info, ticket};
 use cloud_filter::metadata::Metadata;
+use cloud_filter::placeholder::{Placeholder, UpdateOptions};
 use cloud_filter::placeholder_create_info::PlaceholderCreateInfo;
 use cloud_filter::root::{
     HydrationPolicy, HydrationType, PopulationType, SecurityId, Session, SyncRootId,
@@ -106,8 +107,50 @@ pub(crate) fn unregister(path: &Path) -> Result<(), MountError> {
     Ok(())
 }
 
+/// Faz o Windows pedir de novo o conteúdo da raiz e de cada pasta já aberta.
+///
+/// O Windows pede o conteúdo de uma pasta uma vez e depois considera a pasta completa. Depois de
+/// uma sincronização (ou se a primeira resposta veio vazia, antes de as contas sincronizarem),
+/// isso reativa o pedido: na próxima vez que alguém abrir a pasta, os itens que faltam são
+/// criados. Listar as pastas daqui não dispara pedidos, porque o Windows ignora as listagens
+/// feitas pelo próprio provedor.
+pub(crate) fn refresh(root: &Path) -> usize {
+    let mut pending = vec![root.to_path_buf()];
+    let mut refreshed = 0;
+    while let Some(dir) = pending.pop() {
+        match enable_population(&dir) {
+            Ok(()) => refreshed += 1,
+            Err(error) => tracing::debug!(pasta = %dir.display(), %error, "não reativou a pasta"),
+        }
+        let Ok(children) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for child in children.flatten() {
+            if child.file_type().is_ok_and(|kind| kind.is_dir()) {
+                pending.push(child.path());
+            }
+        }
+    }
+    refreshed
+}
+
+fn enable_population(dir: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Sem acesso a dados (não dispara download) e com BACKUP_SEMANTICS (abre pastas).
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)?;
+    Placeholder::from(file)
+        .update(UpdateOptions::default().has_children(), None)
+        .map(drop)
+        .map_err(std::io::Error::other)
+}
+
 /// A conexão vive numa thread própria e termina quando o [`Connected`] é descartado.
 pub(crate) struct Connected {
+    pub(crate) root: PathBuf,
     stop: Option<mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -152,10 +195,15 @@ pub(crate) fn connect(
         })
         .map_err(windows_error)?;
 
-    ready_rx
+    let connected = ready_rx
         .recv()
-        .map_err(|_| MountError::Windows("a conexão terminou antes de começar".into()))??;
+        .map_err(|_| MountError::Windows("a conexão terminou antes de começar".into()))?;
+    connected?;
+    // Corrige pastas que ficaram marcadas como completas numa execução anterior.
+    let refreshed = refresh(&options.path);
+    tracing::info!(pastas = refreshed, "pasta do Acervo conectada");
     Ok(Connected {
+        root: options.path.clone(),
         stop: Some(stop_tx),
         thread: Some(thread),
     })
@@ -218,6 +266,7 @@ impl SyncFilter for AcervoFilter {
         let dir = request.path();
         let relative = self.relative(&dir);
         let entries = self.backend.list(&relative).map_err(|error| {
+            // Falhar deixa a pasta sem conteúdo marcado; o Windows pede de novo na próxima vez.
             tracing::warn!(pasta = %relative, %error, "não foi possível listar");
             cloud_error(error)
         })?;
@@ -227,7 +276,7 @@ impl SyncFilter for AcervoFilter {
             .filter(|entry| !dir.join(&entry.name).exists())
             .map(placeholder)
             .collect();
-        tracing::debug!(pasta = %relative, itens = pending.len(), "criando placeholders");
+        tracing::info!(pasta = %relative, itens = pending.len(), "Windows pediu o conteúdo da pasta");
         for batch in pending.chunks_mut(PLACEHOLDER_BATCH) {
             ticket.pass_with_placeholders(batch).map_err(|error| {
                 tracing::warn!(pasta = %relative, %error, "placeholders recusados");

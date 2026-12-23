@@ -100,7 +100,9 @@ Atividade mostra quanto cada programa baixou.
 - Para tirar a pasta do Windows, feche o app e rode `acervo-cli unmount`. O que não estava baixado
   some da pasta. O conteúdo no OneDrive não é tocado.
 - Por enquanto é só leitura: apagar ou renomear dentro da pasta é recusado.
-- Uma pasta que já foi aberta não recebe sozinha os arquivos novos do OneDrive. Isso vem na fase 3.
+- Depois de cada sincronização, as pastas já abertas voltam a ser consultadas: os arquivos novos do
+  OneDrive aparecem ao abrir a pasta de novo. Arquivos apagados ou renomeados na nuvem continuam
+  aparecendo até a fase 3.
 
 ## Onde ficam os dados
 

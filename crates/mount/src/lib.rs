@@ -103,6 +103,21 @@ pub struct MountHandle {
     _connection: windows::Connected,
 }
 
+impl MountHandle {
+    /// Faz o Windows pedir de novo o conteúdo das pastas já abertas (depois de uma
+    /// sincronização). Devolve quantas pastas foram reativadas. Bloqueia enquanto percorre.
+    pub fn refresh(&self) -> usize {
+        #[cfg(windows)]
+        {
+            windows::refresh(&self._connection.root)
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
+    }
+}
+
 impl std::fmt::Debug for MountHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("MountHandle")
