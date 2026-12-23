@@ -120,7 +120,7 @@ pub(crate) fn refresh(root: &Path) -> usize {
     while let Some(dir) = pending.pop() {
         match enable_population(&dir) {
             Ok(()) => refreshed += 1,
-            Err(error) => tracing::debug!(pasta = %dir.display(), %error, "não reativou a pasta"),
+            Err(error) => tracing::warn!(pasta = %dir.display(), %error, "não reativou a pasta"),
         }
         let Ok(children) = std::fs::read_dir(&dir) else {
             continue;
@@ -277,11 +277,27 @@ impl SyncFilter for AcervoFilter {
             .map(placeholder)
             .collect();
         tracing::info!(pasta = %relative, itens = pending.len(), "Windows pediu o conteúdo da pasta");
+        let mut created = 0;
+        let mut first_error = None;
         for batch in pending.chunks_mut(PLACEHOLDER_BATCH) {
-            ticket.pass_with_placeholders(batch).map_err(|error| {
-                tracing::warn!(pasta = %relative, %error, "placeholders recusados");
-                CloudErrorKind::Unsuccessful
-            })?;
+            // Um item recusado não derruba a pasta: os outros são criados e o erro vai para o log.
+            if let Err(error) = ticket.pass_with_placeholders(batch) {
+                tracing::warn!(pasta = %relative, %error, "o Windows recusou parte dos itens");
+            }
+            for entry in batch.iter() {
+                match entry.result() {
+                    Ok(_) => created += 1,
+                    Err(error) => {
+                        tracing::warn!(pasta = %relative, %error, "item recusado pelo Windows");
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+        }
+        if created == 0 && !pending.is_empty() {
+            // Nada entrou: responder sucesso marcaria a pasta como vazia.
+            tracing::error!(pasta = %relative, erro = ?first_error, "nenhum item da pasta foi aceito");
+            return Err(CloudErrorKind::Unsuccessful);
         }
         Ok(())
     }

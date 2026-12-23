@@ -104,6 +104,11 @@ Atividade mostra quanto cada programa baixou.
   OneDrive aparecem ao abrir a pasta de novo. Arquivos apagados ou renomeados na nuvem continuam
   aparecendo até a fase 3.
 
+## Log
+
+O app grava o log em `%LOCALAPPDATA%\Acervo\data\acervo.log`, recomeçado a cada abertura. É o
+primeiro lugar a olhar quando a pasta no Explorer dá erro.
+
 ## Onde ficam os dados
 
 | O quê | Onde (Windows) |

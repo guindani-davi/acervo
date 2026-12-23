@@ -22,6 +22,10 @@ const LINK_TTL: Duration = Duration::from_secs(30 * 60);
 /// Prefixo da identidade de arquivo guardada no placeholder (versão do formato).
 const FILE_BLOB: &[u8] = b"acervo-f1:";
 
+/// Identificador das pastas no Windows. Elas não baixam nada, mas o Windows recusa ("operação de
+/// nuvem inválida") pastas criadas sem identificador.
+pub const FOLDER_BLOB: &[u8] = b"acervo-d1";
+
 /// Identidade de um arquivo do OneDrive dentro do placeholder.
 pub fn encode_blob(account_id: &str, item_id: &str) -> Vec<u8> {
     let mut blob = FILE_BLOB.to_vec();
@@ -225,7 +229,7 @@ impl Backend for LibraryBackend {
                 size: if row.is_folder { 0 } else { row.size },
                 modified_unix: row.modified_at.as_deref().and_then(parse_rfc3339),
                 blob: if row.is_folder {
-                    Vec::new()
+                    FOLDER_BLOB.to_vec()
                 } else {
                     encode_blob(&row.account_id, &row.id)
                 },
@@ -493,7 +497,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(root.len(), 1);
-        assert!(root[0].is_folder && root[0].blob.is_empty());
+        assert!(root[0].is_folder && root[0].blob == FOLDER_BLOB);
+        assert_eq!(decode_blob(&root[0].blob), None);
         let names: Vec<_> = games
             .iter()
             .map(|entry| (entry.name.as_str(), entry.size))

@@ -26,6 +26,11 @@ impl AppPaths {
         self.config_dir.join("config.toml")
     }
 
+    /// O log do app, refeito a cada abertura.
+    pub fn log_file(&self) -> PathBuf {
+        self.data_dir.join("acervo.log")
+    }
+
     /// O índice do acervo. Pode ser apagado: é refeito na próxima sincronização.
     pub fn index_file(&self) -> PathBuf {
         self.data_dir.join("index.sqlite3")

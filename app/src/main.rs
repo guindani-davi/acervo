@@ -12,15 +12,32 @@ use engine::Engine;
 use engine::paths::AppPaths;
 use tauri::{Manager, RunEvent};
 
-fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,acervo=debug,engine=debug,graph=debug".into()),
-        )
-        .init();
+/// Log no terminal e em `%LOCALAPPDATA%\Acervo\data\acervo.log` (o app não tem console em
+/// release). O arquivo recomeça a cada abertura, para não crescer sem limite.
+fn init_logging(paths: &AppPaths) {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
 
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "info,acervo=debug,engine=debug,graph=debug,mount=debug".into());
+    let file = std::fs::create_dir_all(&paths.data_dir)
+        .and_then(|()| std::fs::File::create(paths.log_file()))
+        .ok();
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(file.map(|file| {
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(file))
+        }))
+        .init();
+}
+
+fn main() {
     let paths = AppPaths::system().expect("pasta de configuração do usuário");
+    init_logging(&paths);
+
     // `--minimized`: ao iniciar com o Windows, fica só na bandeja.
     let start_minimized = std::env::args().any(|arg| arg == "--minimized");
 
