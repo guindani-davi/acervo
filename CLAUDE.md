@@ -24,8 +24,9 @@ mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam
 - Fases 0, 1 e 2 prontas (tabela na seção 7 do plano). Confirmado no Windows do usuário: login das
   contas, sincronização do índice, pastas aparecendo no Explorer e um `.zip` abrindo com download
   parcial.
-- Falta na fase 2: testar RetroArch (escaneamento manual) e Eden pela pasta, e medir na tela
-  Atividade quanto cada um baixa. `acervo-cli stats` mostra quais hashes o OneDrive manda.
+- RetroArch testado pela pasta (escaneamento manual e um jogo rodando). O Eden não lista `.nsz`,
+  então nenhum jogo de Switch da nuvem abre nele como está: decisão pendente em `docs/PLANO.md`
+  §5.4. `acervo-cli stats` mostra quais hashes o OneDrive manda.
 - Próxima: fase 3 (limite de cache de 50 GB configurável, fixar/liberar, delta aplicado nos
   placeholders, incluindo apagar/renomear o que mudou na nuvem).
 
@@ -66,6 +67,14 @@ mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam
   são esperados.
 - Escrita (`write_at`) precisa de offset alinhado em 4 KiB e tamanho múltiplo de 4 KiB, exceto no
   fim do arquivo (`mount::align`).
+- Programas gravam dentro do Acervo (o RetroArch põe o `.srm` ao lado da ROM; havia um `.nsp`
+  descomprimido na pasta do Switch). Esses arquivos ficam só locais e não podem ser apagados nem
+  sobrescritos pelo delta da fase 3.
+- O Windows não libera espaço na hora com `attrib +U`. Para testar download do zero, liberar com
+  `CfDehydratePlaceholder` (handle aberto com escrita, offset 0, tamanho -1).
+- A tela Atividade fica só na memória e leituras com sucesso não vão para o log. Para medir quanto
+  um programa baixou, comparar o tamanho no disco (`GetCompressedFileSizeW`) antes e depois.
+- Neste Windows o `cargo` não está no PATH de shells antigos: prefixar `C:\Users\Davi\.cargo\bin`.
 - Notas de comportamento da Cloud Files API, testadas pelos autores da `cloud-filter`, estão no
   repositório `ho-229/cloud-filter-rs` (`tests/behavior/lifecycle.md` e
   `examples/cloud-mirror/DESIGN.md`).

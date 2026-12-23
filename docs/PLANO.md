@@ -292,15 +292,42 @@ ROMs são `.7z`, o CRC que o OneDrive conhece é o do arquivo compactado, não o
 da ROM, e não casa com o banco da libretro. Sobraria só o nome, que é o que o
 escaneamento manual já usa.
 
-Observação a verificar na fase 2: para cores que não abrem `.7z` direto (ex.:
+Observação ainda não verificada: para cores que não abrem `.7z` direto (ex.:
 PS2), o RetroArch extrai o jogo para uma pasta temporária antes de rodar. O
 primeiro uso de um jogo grande custa o download mais a extração.
+
+**Medido na fase 2 (23/12/2026):** o escaneamento manual de
+`Jogos\retroarch\roms\game boy` gerou a playlist apontando para o Acervo.
+Abrir o Pokemon Yellow (`.zip` de 495 KB, liberado antes do teste) baixou o
+zip inteiro, como esperado: o RetroArch lê o zip todo para descompactar a ROM
+na memória. O jogo carregou (CRC conferido no log do RetroArch).
+
+**Saves dentro do Acervo:** com `savefiles_in_content_dir = "true"` (e
+`savestates_in_content_dir`), o RetroArch grava o `.srm` ao lado da ROM, ou
+seja, dentro da pasta do Acervo. Enquanto o app for só leitura, esse arquivo
+fica só local (deixa de ser placeholder e não sobe para a nuvem). Até a fase 4,
+o RetroArch deve salvar fora do Acervo (`savefiles_in_content_dir = "false"`,
+pastas `saves`/`states` do próprio RetroArch). A fase 3, ao aplicar o delta,
+não pode apagar nem sobrescrever arquivos locais que não são placeholders.
 
 ### 5.4 Outros emuladores (Eden/Switch)
 
 Ficam fora do RetroArch e têm o próprio "diretório de jogos", que lê o
-cabeçalho de cada arquivo. Com hidratação parcial (§5.1) isso deve ser barato.
-Será medido na fase 2.
+cabeçalho de cada arquivo.
+
+**Medido na fase 2 (23/12/2026), Eden v0.2.1:** o Eden **não lista `.nsz`**
+(NSP comprimido). Com `Jogos\switch\roms` como diretório de jogos (busca em
+subpastas ligada), ele mostrou só um `.nsp` que alguém descomprimiu localmente
+dentro do Acervo, e não pediu nenhum byte dos 81 GB de `.nsz`. Ou seja, o
+escaneamento é barato porque ignora tudo, e nenhum jogo da nuvem abre no Eden
+como está. O custo de ler o cabeçalho de um `.nsp`/`.xci` sob demanda continua
+sem medir. Caminhos possíveis, a decidir:
+
+- guardar os jogos de Switch na nuvem como `.nsp`/`.xci` (ocupa mais espaço no
+  OneDrive);
+- descomprimir sob demanda para uma pasta local fora do Acervo, só os jogos em
+  uso;
+- trocar por um emulador que abra `.nsz`.
 
 ## 6. Servidor Ubuntu (Jellyfin, música)
 
@@ -382,7 +409,7 @@ exigiria listar centenas de milhares de itens a cada visita.
 |---|---|---|
 | **0. Base + auth** ✔ | registro no Entra; esqueleto Tauri + Angular (DaisyUI, temas, lateral); tela **Contas** com login das 4 contas; listar `Acervo/` de cada uma | Linux/Windows |
 | **1. Índice** ✔ (falta ver quais hashes vêm: `acervo-cli stats`) | delta de todas as contas para o SQLite, só dentro de `Acervo/`; árvore unificada; telas **Início**, **Explorar** (navegar/buscar) e **Colisões**; **verificar quais hashes vêm** | Linux/Windows |
-| **2. Montagem só leitura (MVP)** ✔ no Windows: pastas aparecem e um `.zip` abre pelo Explorer (falta RetroArch e Eden, e medir quanto leem) | sync root, placeholders populados sob demanda e **hidratação parcial por intervalo**. **Aqui o RetroArch já funciona** (escaneamento manual). Tela **Atividade**. Medir quanto RetroArch/Eden leem. | Windows |
+| **2. Montagem só leitura (MVP)** ✔ no Windows: pastas aparecem, um `.zip` abre pelo Explorer e o RetroArch roda pela pasta. Eden não abre `.nsz` (§5.4) | sync root, placeholders populados sob demanda e **hidratação parcial por intervalo**. **Aqui o RetroArch já funciona** (escaneamento manual). Tela **Atividade**. Medir quanto RetroArch/Eden leem. | Windows |
 | **3. Cache e pin** | limite de cache configurável na tela Configurações (50 GB padrão), ações de fixar/liberar no Explorar, com remoção dos menos usados, pin/unpin, status no Explorer, delta aplicado nos placeholders | Windows |
 | **4. Escrita** | criar/renomear/apagar local → nuvem, placement por espaço livre | Windows |
 | **5. Acabamento** | iniciar com o Windows, instalador, passes do unslop | Windows |
