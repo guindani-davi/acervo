@@ -34,6 +34,9 @@ const WRITE_CHUNK: usize = 1 << 20;
 /// Placeholders entregues ao Windows de cada vez.
 const PLACEHOLDER_BATCH: usize = 500;
 
+/// Intervalo mínimo entre duas linhas de log da mesma leitura com falha.
+const FAILURE_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn root_id() -> Result<SyncRootId, MountError> {
     let sid = SecurityId::current_user().map_err(windows_error)?;
     Ok(SyncRootIdBuilder::new(PROVIDER_NAME)
@@ -180,6 +183,7 @@ pub(crate) fn connect(
             let filter = AcervoFilter {
                 root: root.clone(),
                 backend,
+                failures: Default::default(),
             };
             match Session::new().connect(&root, filter) {
                 Ok(connection) => {
@@ -212,10 +216,23 @@ pub(crate) fn connect(
 struct AcervoFilter {
     root: PathBuf,
     backend: Arc<dyn Backend>,
+    /// Última vez que a falha de cada arquivo foi para o log.
+    failures: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 
 impl AcervoFilter {
     /// `C:\Users\x\Acervo\jogos\snes` → `jogos/snes`.
+    fn should_log(&self, path: &str) -> bool {
+        let mut logged = self.failures.lock().expect("lock");
+        let now = std::time::Instant::now();
+        logged.retain(|_, at| now.duration_since(*at) < FAILURE_LOG_INTERVAL);
+        if logged.contains_key(path) {
+            return false;
+        }
+        logged.insert(path.to_owned(), now);
+        true
+    }
+
     fn relative(&self, path: &Path) -> String {
         let root_parts = self.root.components().count();
         let parts: Vec<String> = path
@@ -342,7 +359,10 @@ impl SyncFilter for AcervoFilter {
             .read(&read, &mut |data| writer.write(data))
             .and_then(|()| writer.finish().map(drop));
         result.map_err(|error| {
-            tracing::warn!(arquivo = %read.path, %error, "leitura falhou");
+            // O Windows repete a leitura várias vezes por segundo: uma linha por arquivo e minuto.
+            if self.should_log(&read.path) {
+                tracing::warn!(arquivo = %read.path, %error, "leitura falhou");
+            }
             cloud_error(error)
         })
     }

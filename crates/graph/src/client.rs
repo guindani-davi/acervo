@@ -106,17 +106,21 @@ impl GraphClient {
             #[serde(default)]
             size: u64,
         }
-        let mut url = self.url(&format!(
+        // Sem `$select`: com ele o OneDrive pessoal pode omitir o `@microsoft.graph.downloadUrl`,
+        // que é uma anotação e não um campo do item.
+        let url = self.url(&format!(
             "me/drive/items/{}",
             utf8_percent_encode(item_id, SEGMENT)
         ));
-        url.query_pairs_mut()
-            .append_pair("$select", "id,size,@microsoft.graph.downloadUrl");
         let download: Download = self.get_json(token, url).await?;
         let url = download
             .url
             .and_then(|url| Url::parse(&url).ok())
-            .ok_or_else(|| GraphError::NotFound(format!("download de {item_id}")))?;
+            .ok_or_else(|| GraphError::Api {
+                status: 200,
+                code: "noDownloadUrl".into(),
+                message: format!("o OneDrive não deu link de download para o item {item_id}"),
+            })?;
         Ok((url, download.size))
     }
 
@@ -408,10 +412,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_download_link_is_not_reported_as_missing_item() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/me/drive/items/f1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "f1", "size": 10})),
+            )
+            .mount(&server)
+            .await;
+
+        let error = client_for(&server)
+            .download_url("tk", "f1")
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, GraphError::Api { ref code, .. } if code == "noDownloadUrl"));
+    }
+
+    #[tokio::test]
     async fn downloads_a_range_from_the_direct_link() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/v1.0/me/drive/items/f1"))
+            // Com `$select` o OneDrive pessoal pode omitir o link.
+            .and(wiremock::matchers::query_param_is_missing("$select"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": "f1", "size": 10,
                 "@microsoft.graph.downloadUrl": format!("{}/dl/f1?tempauth=x", server.uri())
