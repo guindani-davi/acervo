@@ -1,5 +1,6 @@
 import type { Observable } from 'rxjs';
 import type { ActivitySnapshot } from '../../../core/ipc/bindings/ActivitySnapshot';
+import type { CacheStatus } from '../../../core/ipc/bindings/CacheStatus';
 import type { CollisionReport } from '../../../core/ipc/bindings/CollisionReport';
 import type { LibraryListing } from '../../../core/ipc/bindings/LibraryListing';
 import type { MountStatus } from '../../../core/ipc/bindings/MountStatus';
@@ -52,4 +53,22 @@ export abstract class ILibraryApi {
 
   /** Algum download começou, avançou ou terminou. */
   public abstract activityChanges(): Observable<void>;
+
+  /** Quanto do acervo está no computador, e o limite do cache. */
+  public abstract cacheStatus(): Observable<CacheStatus>;
+
+  /** Cada mudança no uso do cache. */
+  public abstract cacheChanges(): Observable<CacheStatus>;
+
+  /** Libera tudo que não está fixado. */
+  public abstract freeCache(): Observable<CacheStatus>;
+
+  /** "Sempre manter neste dispositivo" (o download acontece em segundo plano). */
+  public abstract pin(path: string): Observable<void>;
+
+  /** "Liberar espaço" (acontece em segundo plano). */
+  public abstract free(path: string): Observable<void>;
+
+  /** Mostra o item no Explorer. */
+  public abstract reveal(path: string, isFolder: boolean): Observable<void>;
 }

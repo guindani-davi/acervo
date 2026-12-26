@@ -2,8 +2,10 @@ import { DecimalPipe } from '@angular/common';
 import { Component, computed, inject } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { LucideFolderOpen, LucideRefreshCw, LucideTriangleAlert } from '@lucide/angular';
+import { formatBytes } from '../../../../core/formatting/bytes';
 import { BytesPipe } from '../../../../core/formatting/bytes.pipe';
 import { swatchFor } from '../../../../ui/account-swatch';
+import { ConfirmService } from '../../../../ui/confirm-dialog/confirm.service';
 import { SyncStateLabel } from '../../components/sync-state-label';
 import { SyncStore } from '../../state/sync.store';
 
@@ -23,6 +25,7 @@ import { SyncStore } from '../../state/sync.store';
 })
 export class Home {
   protected readonly sync = inject(SyncStore);
+  private readonly confirm = inject(ConfirmService);
   protected readonly swatchFor = swatchFor;
 
   /** Linhas por conta: números do índice com a situação da sincronização. */
@@ -34,6 +37,15 @@ export class Home {
       counts: overview?.accounts.find((account) => account.accountId === status.accountId),
     }));
   });
+
+  /** Libera o cache depois de confirmar (os arquivos voltam a baixar quando forem abertos). */
+  protected async freeCache(used: number): Promise<void> {
+    const confirmed = await this.confirm.ask(
+      `Liberar ${formatBytes(used)} do computador? Os arquivos continuam na nuvem e baixam de novo quando forem abertos. Os fixados ficam.`,
+      'Liberar',
+    );
+    if (confirmed) this.sync.freeCache();
+  }
 
   protected readonly attention = computed(() =>
     this.sync

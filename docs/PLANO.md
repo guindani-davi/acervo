@@ -261,13 +261,62 @@ cada programa lê de fato será medido na fase 2.
 
 ### 5.2 Cache local
 
-- Limite padrão: **50 GB**, configurável no arquivo de configuração
-  (`%APPDATA%\Acervo\config.toml`) e por comando:
-  `acervo config set cache.max 80GB`. Vale na hora, sem reiniciar.
-- Ao passar do limite, os arquivos menos usados recentemente voltam a ser
-  placeholders. Arquivos fixados ("Sempre manter neste dispositivo") não entram
-  na conta de remoção.
+- Limite padrão: **50 GB** (base 1024, como o Windows mostra), em
+  Configurações › Sincronização ou `cache-limit-gb` no `config.toml`. Vale na
+  hora, sem reiniciar.
+- Conta o que está de fato no disco (`OnDiskDataSize` de cada placeholder,
+  somando trechos parciais). Fixados aparecem à parte e não contam.
+- Ao passar do limite, os arquivos usados há mais tempo voltam a ser
+  placeholders até o cache ficar em 90% do limite. "Usado" é o mais recente
+  entre o último download feito pelo app (tabela `local_use` do índice) e o
+  último acesso registrado pelo Windows. Arquivos abertos ficam para a próxima.
+- A medição roda 15 s depois de cada rajada de downloads e a cada 5 minutos.
 - Isso também protege contra um scan acidental que tente ler tudo.
+
+**Fase 3 (26/12/2026):**
+
+- Fixar ("Sempre manter neste dispositivo", pelo Explorer, pela tela
+  Explorar ou `acervo-cli fixar`) baixa o arquivo inteiro em segundo plano, um
+  por vez; numa pasta, cria os placeholders das subpastas que ninguém abriu e
+  fixa tudo. Liberar apaga a cópia local e volta o pin ao normal, para uma
+  leitura posterior não ser desfeita. Testado no Windows: arquivo, pasta,
+  liberar logo depois de baixar e leitura parcial (5 MB de 193 MB contados como
+  5 MB).
+- Limite testado no Windows com 1 GB: lido um `.nsz` de 1,3 GB inteiro, o app
+  liberou primeiro o arquivo usado há mais tempo e depois o `.nsz`; na primeira
+  passada o `.nsz` ainda estava aberto e saiu na seguinte.
+- **Leitura sequencial (26/12/2026):** ler 1,3 GB de uma vez levou 421 s. Para
+  cada leitura de 8 MB do programa, o Windows faz dois pedidos ao mesmo tempo
+  (4 KB e o resto), e dados antecipados só contam depois de gravados: enquanto
+  um download ainda chegava, o pedido seguinte baixava os mesmos bytes de novo.
+  Mudanças:
+  - read-ahead que cresce em leitura sequencial: 4 MB, dobra a cada pedido
+    seguido, até 64 MB; volta a 4 MB quando o acesso salta (`mount::readahead`);
+  - pedido que cai num download em andamento espera os bytes e entrega da
+    memória, sem ir à rede (`mount::inflight`). Só downloads de até 64 MB ficam
+    na memória; fixar (arquivo inteiro) vai direto para o disco.
+
+  Resultado: de centenas de pedidos com dados repetidos (até 10 downloads de
+  64 MB ao mesmo tempo) para 26 downloads e 1,3 GB baixados para 1,1 GB lidos.
+  Acesso aleatório continua pequeno (4 KB no fim de um `.7z` baixou 6,9 KB). A
+  velocidade não melhorou nessa medição porque o OneDrive estava entregando uns
+  3,6 MB/s por conexão (a internet media 59 MB/s; fixar o `.nsz` inteiro, num
+  pedido só, também deu 3,6 MB/s, contra 37 MB/s três dias antes), provavelmente
+  limite depois de vários GB baixados nos testes. Medir de novo com o OneDrive
+  normal; se a conexão única for o teto, baixar trechos grandes em paralelo.
+- Ao conectar, o app confere os pins de tudo que está no disco: fixar ou
+  liberar marcado com o app fechado (pelo Explorer ou pela CLI) é cumprido
+  quando ele abre.
+- O delta é aplicado nos placeholders que já existem no disco, depois de cada
+  sincronização e ao conectar: some o que foi apagado, renomeado ou movido (o
+  nome novo aparece quando a pasta é aberta de novo), o que mudou de conteúdo
+  tem tamanho e data atualizados e a cópia local liberada (se estava fixado,
+  baixa de novo). Pasta apagada na nuvem só sai se dentro só houver
+  placeholders. Arquivos comuns e placeholders alterados no computador nunca são
+  tocados. Coberto por testes; ainda sem teste com mudança real na nuvem.
+- O Windows libera sozinho, com o tempo, trechos de arquivos não fixados
+  (`AutoDehydrationAllowed`): em três dias, todos os trechos baixados na fase 2
+  tinham voltado a ficar só na nuvem.
 
 ### 5.3 Como o RetroArch monta a biblioteca
 
@@ -465,7 +514,7 @@ exigiria listar centenas de milhares de itens a cada visita.
 | **0. Base + auth** ✔ | registro no Entra; esqueleto Tauri + Angular (DaisyUI, temas, lateral); tela **Contas** com login das 4 contas; listar `Acervo/` de cada uma | Linux/Windows |
 | **1. Índice** ✔ (falta ver quais hashes vêm: `acervo-cli stats`) | delta de todas as contas para o SQLite, só dentro de `Acervo/`; árvore unificada; telas **Início**, **Explorar** (navegar/buscar) e **Colisões**; **verificar quais hashes vêm** | Linux/Windows |
 | **2. Montagem só leitura (MVP)** ✔ no Windows: pastas aparecem, um `.zip` abre pelo Explorer e o RetroArch roda pela pasta. Eden não abre `.nsz` (§5.4) | sync root, placeholders populados sob demanda e **hidratação parcial por intervalo**. **Aqui o RetroArch já funciona** (escaneamento manual). Tela **Atividade**. Medir quanto RetroArch/Eden leem. | Windows |
-| **3. Cache e pin** | limite de cache configurável na tela Configurações (50 GB padrão), ações de fixar/liberar no Explorar, com remoção dos menos usados, pin/unpin, status no Explorer, delta aplicado nos placeholders | Windows |
+| **3. Cache e pin** ✔ no Windows: fixar/liberar (Explorer, Explorar e CLI), cache medido e limite liberando os usados há mais tempo. Delta nos placeholders coberto por testes, sem teste real com mudança na nuvem | limite de cache configurável na tela Configurações (50 GB padrão), ações de fixar/liberar no Explorar, com remoção dos menos usados, pin/unpin, status no Explorer, delta aplicado nos placeholders | Windows |
 | **4. Escrita** | criar/renomear/apagar local → nuvem, placement por espaço livre | Windows |
 | **5. Acabamento** | iniciar com o Windows, instalador, passes do unslop | Windows |
 

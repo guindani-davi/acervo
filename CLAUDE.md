@@ -27,15 +27,18 @@ mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam
 - RetroArch testado pela pasta (escaneamento manual e um jogo rodando). O Eden estável não lê `.nsz`:
   a nuvem fica só com `.nsz` e o `.nsp` descomprimido fica só local, ignorado pelo app
   (`docs/PLANO.md` §5.4). `acervo-cli stats` mostra quais hashes o OneDrive manda.
-- Próxima: fase 3 (limite de cache de 50 GB configurável, fixar/liberar, delta aplicado nos
-  placeholders, incluindo apagar/renomear o que mudou na nuvem).
+- Fase 3 feita (`docs/PLANO.md` §5.2): limite do cache, fixar/liberar (Explorer, Explorar,
+  `acervo-cli fixar`/`liberar`/`cache`) e delta aplicado nos placeholders (`engine::local`).
+  Fixar, liberar e medição testados no Windows; apagar/renomear da nuvem só por testes.
+- Próxima: fase 4 (escrita), com lista de ignorados começando por `*.nsp`.
 
 ## Estrutura
 
 - `crates/graph`: OAuth (PKCE + loopback) e Microsoft Graph (delta, download por trecho).
 - `crates/engine`: contas, índice SQLite, sincronização, backend da pasta, atividade, config.
 - `crates/mount`: a pasta no Explorer (crate `cloud-filter`). Código real só em `#[cfg(windows)]`.
-- `crates/cli`: `acervo-cli` (`sync`, `tree`, `find`, `collisions`, `stats`, `mount`, `unmount`).
+- `crates/cli`: `acervo-cli` (`sync`, `tree`, `find`, `collisions`, `stats`, `mount`, `unmount`,
+  `cache`, `fixar`, `liberar`).
 - `app`: Tauri 2 (comandos, bandeja, eventos). `ui`: Angular 22 zoneless + DaisyUI 5, com APIs
   falsas que deixam a interface abrir no navegador (`npm run dev:ui`).
 - Tipos Rust → TypeScript gerados por `ts-rs` ao rodar `cargo test` (em
@@ -81,7 +84,23 @@ mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam
   `PROGRESSIVE` libera a leitura com 1 a 2 MB e cancela o resto ao fechar (cancelamento é normal,
   não é falha). `PARTIAL` não é suportada pelo Windows. Encerrar o atendimento antes do fim do
   pedido não adianta: o Windows espera até o tempo-limite de 60 s. Detalhes em `docs/PLANO.md` §5.4.
+- O Windows disfarça placeholders para os processos: sem reparse point nos atributos (só
+  `0x400000` enquanto falta baixar algo) e um placeholder já baixado parece arquivo comum. Não
+  filtrar pelo atributo: perguntar o estado de cada item (`mount::local::state`, que liga
+  `PHCM_EXPOSE_PLACEHOLDERS` no processo). Arquivo comum responde "não é arquivo de nuvem".
+- Logo depois de um download, outro processo (o indexador do Windows) abre o arquivo por alguns
+  segundos: liberar falha com "faria com que um oplock fosse danificado" (erro 801). Tratar como
+  "em uso" e tentar de novo (`mount::local::retry_busy`).
+- Dados antecipados só contam para o Windows depois de gravados: numa leitura sequencial ele pede
+  o trecho seguinte enquanto o download anterior ainda chega. Sem `mount::inflight`, cada pedido
+  baixava de novo os mesmos bytes. Download grande (fixar) não pode ficar na memória.
+- Antes de culpar o app por lentidão, comparar com a internet (download público) e com fixar o
+  arquivo inteiro: em 26/12/2026 o OneDrive entregava 3,6 MB/s por conexão na conta 3.
+- Apagar placeholder pelo próprio app passa pelo callback `delete`: só o processo do Acervo é
+  aprovado (apagar pelo Explorer continua recusado até a fase 4).
 - Neste Windows o `cargo` não está no PATH de shells antigos: prefixar `C:\Users\Davi\.cargo\bin`.
+- `prettier --write` numa pasta troca CRLF por LF em arquivos que não mudaram: rodar só nos
+  arquivos alterados, ou desfazer depois os que não aparecem no `git diff`.
 - Notas de comportamento da Cloud Files API, testadas pelos autores da `cloud-filter`, estão no
   repositório `ho-229/cloud-filter-rs` (`tests/behavior/lifecycle.md` e
   `examples/cloud-mirror/DESIGN.md`).

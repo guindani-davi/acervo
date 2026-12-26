@@ -177,6 +177,7 @@ fn merge(rows: Vec<IndexedItem>) -> Vec<LibraryEntry> {
                 modified_at: group.iter().filter_map(|row| row.modified_at.clone()).max(),
                 accounts,
                 collision: false,
+                local: None,
             });
         } else {
             let collision = group.len() > 1;
@@ -188,6 +189,7 @@ fn merge(rows: Vec<IndexedItem>) -> Vec<LibraryEntry> {
                 modified_at: row.modified_at,
                 accounts: vec![row.account_id],
                 collision,
+                local: None,
             }));
         }
     }

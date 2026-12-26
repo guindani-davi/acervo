@@ -1,6 +1,8 @@
-import { delay, type Observable, of, Subject, throwError } from 'rxjs';
+import { delay, map, type Observable, of, Subject, throwError } from 'rxjs';
 import type { ActivitySnapshot } from '../core/ipc/bindings/ActivitySnapshot';
 import type { AccountRef } from '../core/ipc/bindings/AccountRef';
+import type { CacheStatus } from '../core/ipc/bindings/CacheStatus';
+import type { LocalState } from '../core/ipc/bindings/LocalState';
 import type { CollisionReport } from '../core/ipc/bindings/CollisionReport';
 import type { LibraryEntry } from '../core/ipc/bindings/LibraryEntry';
 import type { LibraryListing } from '../core/ipc/bindings/LibraryListing';
@@ -52,6 +54,16 @@ export const SAMPLE_FILES: SampleFile[] = [
     size: 21 * MB,
   },
 ];
+
+/** O que já está no computador nos dados de exemplo (o resto fica só na nuvem). */
+export function sampleLocal(): Map<string, LocalState> {
+  return new Map<string, LocalState>([
+    ['jogos/ps2/god of war (usa).7z', { kind: 'partial', bytes: 1.2 * GB }],
+    ['jogos/snes/chrono trigger (usa).7z', { kind: 'local' }],
+    ['jogos/switch', { kind: 'pinned' }],
+    ['jogos/switch/pokemon legends arceus.nsp', { kind: 'pinned' }],
+  ]);
+}
 
 const MINUTE = 60_000;
 
@@ -190,11 +202,15 @@ interface Row {
 export class LibraryFakeApi extends ILibraryApi {
   public files: SampleFile[];
   public statuses: SyncStatus[];
-  public settingsValue: Settings = { syncIntervalMinutes: 5 };
+  public settingsValue: Settings = { syncIntervalMinutes: 5, cacheLimitGb: 50 };
   public syncRequests = 0;
   public mount: MountStatus = { kind: 'active', path: 'C:\\Users\\davi\\Acervo' };
   public activitySnapshot: ActivitySnapshot = sampleActivity();
   public folderOpens = 0;
+  /** O que está no computador, pela chave `fold(caminho)`. */
+  public local: Map<string, LocalState> = sampleLocal();
+  public reveals: string[] = [];
+  public readonly cacheEvents = new Subject<CacheStatus>();
   public readonly mountEvents = new Subject<MountStatus>();
   public readonly activityEvents = new Subject<void>();
   public readonly statusEvents = new Subject<SyncStatus>();
@@ -217,7 +233,11 @@ export class LibraryFakeApi extends ILibraryApi {
       return this.fail('path_not_found', `a pasta ${clean} não existe no acervo`);
     }
     const children = rows.filter((row) => fold(parentOf(row.path)) === fold(clean));
-    return this.reply({ path: clean, entries: merge(children), accounts: SAMPLE_ACCOUNT_REFS });
+    return this.reply({
+      path: clean,
+      entries: this.annotate(merge(children)),
+      accounts: SAMPLE_ACCOUNT_REFS,
+    });
   }
 
   public override search(query: string): Observable<SearchResults> {
@@ -227,7 +247,7 @@ export class LibraryFakeApi extends ILibraryApi {
       : [];
     return this.reply({
       query: query.trim(),
-      entries: merge(matches),
+      entries: this.annotate(merge(matches)),
       truncated: false,
       accounts: SAMPLE_ACCOUNT_REFS,
     });
@@ -278,7 +298,9 @@ export class LibraryFakeApi extends ILibraryApi {
   public override saveSettings(settings: Settings): Observable<Settings> {
     this.settingsValue = {
       syncIntervalMinutes: Math.min(Math.max(settings.syncIntervalMinutes, 1), 1440),
+      cacheLimitGb: Math.min(Math.max(Math.round(settings.cacheLimitGb), 1), 100_000),
     };
+    this.cacheEvents.next(this.cacheValue());
     return this.reply(this.settingsValue);
   }
 
@@ -309,6 +331,89 @@ export class LibraryFakeApi extends ILibraryApi {
 
   public override activityChanges(): Observable<void> {
     return this.activityEvents;
+  }
+
+  public override cacheStatus(): Observable<CacheStatus> {
+    return this.reply(this.cacheValue());
+  }
+
+  public override cacheChanges(): Observable<CacheStatus> {
+    return this.cacheEvents;
+  }
+
+  public override freeCache(): Observable<CacheStatus> {
+    for (const [key, state] of [...this.local]) {
+      if (state.kind !== 'pinned') this.local.delete(key);
+    }
+    return this.changedCache();
+  }
+
+  public override pin(path: string): Observable<void> {
+    const prefix = fold(path);
+    this.local.set(prefix, { kind: 'pinned' });
+    for (const row of this.rows()) {
+      if (fold(row.path).startsWith(`${prefix}/`))
+        this.local.set(fold(row.path), { kind: 'pinned' });
+    }
+    return this.changedCache().pipe(map(() => undefined));
+  }
+
+  public override free(path: string): Observable<void> {
+    const prefix = fold(path);
+    for (const key of [...this.local.keys()]) {
+      if (key === prefix || key.startsWith(`${prefix}/`)) this.local.delete(key);
+    }
+    return this.changedCache().pipe(map(() => undefined));
+  }
+
+  public override reveal(path: string): Observable<void> {
+    this.reveals.push(path);
+    return this.reply(undefined);
+  }
+
+  /** Uso do cache a partir de `local`. */
+  public cacheValue(): CacheStatus {
+    const sizes = new Map(this.files.map((file) => [fold(file.path), file.size]));
+    let used = 0;
+    let pinned = 0;
+    let files = 0;
+    for (const [key, state] of this.local) {
+      const size = sizes.get(key);
+      if (size === undefined) continue;
+      files += 1;
+      if (state.kind === 'pinned') pinned += size;
+      else if (state.kind === 'partial') used += state.bytes;
+      else if (state.kind === 'local') used += size;
+    }
+    return {
+      active: this.mount.kind === 'active',
+      used,
+      pinned,
+      limit: this.settingsValue.cacheLimitGb * GB,
+      files,
+    };
+  }
+
+  private changedCache(): Observable<CacheStatus> {
+    const status = this.cacheValue();
+    this.cacheEvents.next(status);
+    return this.reply(status);
+  }
+
+  /** Preenche o que está no computador, como `Engine::annotate`. */
+  private annotate(entries: LibraryEntry[]): LibraryEntry[] {
+    if (this.mount.kind !== 'active') return entries;
+    return entries.map((entry) => {
+      const state = this.local.get(fold(entry.path)) ?? null;
+      return {
+        ...entry,
+        local: entry.isFolder
+          ? state?.kind === 'pinned'
+            ? state
+            : null
+          : (state ?? { kind: 'cloud' }),
+      };
+    });
   }
 
   /** Arquivos e as pastas implícitas no caminho de cada um. */
@@ -381,6 +486,7 @@ function merge(rows: Row[]): LibraryEntry[] {
         modifiedAt: '2026-12-01T10:00:00Z',
         accounts: [...new Set(group.map((row) => row.account))],
         collision: false,
+        local: null,
       });
     } else {
       for (const row of group) {
@@ -392,6 +498,7 @@ function merge(rows: Row[]): LibraryEntry[] {
           modifiedAt: '2026-11-20T18:30:00Z',
           accounts: [row.account],
           collision: group.length > 1,
+          local: null,
         });
       }
     }

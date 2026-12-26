@@ -83,6 +83,9 @@ Comandos:
 | `stats` | números por conta, com quantos arquivos trouxeram cada hash |
 | `mount` | conecta a pasta do Acervo no Explorer até Ctrl-C (só Windows, com o app fechado) |
 | `unmount` | desfaz o registro da pasta no Windows |
+| `cache` | quanto do acervo está no computador, o limite e os maiores arquivos |
+| `fixar <caminho>` | "Sempre manter neste dispositivo" (o app baixa, se estiver aberto) |
+| `liberar <caminho>` | "Liberar espaço" (o app libera, se estiver aberto) |
 
 Usa a mesma configuração, o mesmo índice e o mesmo cofre de credenciais do app. Com o app aberto,
 os dois disputam o índice; prefira um de cada vez.

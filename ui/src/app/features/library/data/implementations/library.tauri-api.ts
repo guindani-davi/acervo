@@ -1,5 +1,6 @@
 import type { Observable } from 'rxjs';
 import type { ActivitySnapshot } from '../../../../core/ipc/bindings/ActivitySnapshot';
+import type { CacheStatus } from '../../../../core/ipc/bindings/CacheStatus';
 import type { CollisionReport } from '../../../../core/ipc/bindings/CollisionReport';
 import type { LibraryListing } from '../../../../core/ipc/bindings/LibraryListing';
 import type { MountStatus } from '../../../../core/ipc/bindings/MountStatus';
@@ -10,6 +11,7 @@ import type { SyncStatus } from '../../../../core/ipc/bindings/SyncStatus';
 import { command } from '../../../../core/ipc/command';
 import {
   ACTIVITY_CHANGED_EVENT,
+  CACHE_STATUS_EVENT,
   event,
   LIBRARY_CHANGED_EVENT,
   MOUNT_STATUS_EVENT,
@@ -77,5 +79,29 @@ export class LibraryTauriApi extends ILibraryApi {
 
   public override activityChanges(): Observable<void> {
     return event(ACTIVITY_CHANGED_EVENT);
+  }
+
+  public override cacheStatus(): Observable<CacheStatus> {
+    return command('cache_status');
+  }
+
+  public override cacheChanges(): Observable<CacheStatus> {
+    return event(CACHE_STATUS_EVENT);
+  }
+
+  public override freeCache(): Observable<CacheStatus> {
+    return command('cache_free_all');
+  }
+
+  public override pin(path: string): Observable<void> {
+    return command('pin_path', { path });
+  }
+
+  public override free(path: string): Observable<void> {
+    return command('free_path', { path });
+  }
+
+  public override reveal(path: string, isFolder: boolean): Observable<void> {
+    return command('reveal_path', { path, isFolder });
   }
 }

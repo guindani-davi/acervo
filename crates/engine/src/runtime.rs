@@ -1,16 +1,21 @@
 //! Monta os serviços do núcleo juntos (configuração, contas, índice, sincronização e leitura do
 //! acervo), para o app e a CLI usarem a mesma montagem.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::accounts::AccountService;
 use crate::activity::ActivityLog;
-use crate::config::{ConfigFile, ConfigStore};
-use crate::dto::{AccountRef, ActivitySnapshot, MountStatus, Settings};
-use crate::error::Result;
-use crate::index::Index;
+use crate::cache::CacheService;
+use crate::config::{ConfigFile, ConfigStore, MAX_CACHE_LIMIT_GB};
+use crate::dto::{
+    AccountRef, ActivitySnapshot, CacheStatus, LibraryEntry, LocalState, MountStatus, Settings,
+};
+use crate::error::{EngineError, Result};
+use crate::index::{Index, key};
 use crate::library::Library;
+use crate::local;
 use crate::mount_backend::LibraryBackend;
 use crate::paths::AppPaths;
 use crate::sync::{SyncObserver, SyncService};
@@ -23,21 +28,31 @@ pub struct Engine {
     pub library: Arc<Library>,
     pub sync: Arc<SyncService>,
     pub activity: Arc<ActivityLog>,
+    pub cache: Arc<CacheService>,
     observer: Arc<dyn SyncObserver>,
     default_mount_dir: PathBuf,
     mount: Arc<Mutex<MountState>>,
 }
 
+#[derive(Default)]
 struct MountState {
-    status: MountStatus,
-    handle: Option<mount::MountHandle>,
+    status: Option<MountStatus>,
+    handle: Option<Arc<mount::MountHandle>>,
+    backend: Option<Arc<LibraryBackend>>,
 }
 
-/// Repassa os avisos e, quando o índice muda, faz o Windows pedir de novo o conteúdo das pastas
-/// já abertas (senão os itens novos não aparecem nelas).
+impl MountState {
+    fn connected(&self) -> Option<(Arc<mount::MountHandle>, Arc<LibraryBackend>)> {
+        Some((self.handle.clone()?, self.backend.clone()?))
+    }
+}
+
+/// Repassa os avisos e, quando o índice muda, aplica nos placeholders o que mudou na nuvem e faz
+/// o Windows pedir de novo o conteúdo das pastas já abertas (senão os itens novos não aparecem).
 struct RefreshMount {
     inner: Arc<dyn SyncObserver>,
     mount: Arc<Mutex<MountState>>,
+    cache: Arc<CacheService>,
     /// Uma passada por vez: os avisos chegam em rajada durante uma sincronização longa.
     running: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -53,13 +68,16 @@ impl SyncObserver for RefreshMount {
         if self.running.swap(true, Ordering::AcqRel) {
             return;
         }
-        let mount = self.mount.clone();
+        let connected = self.mount.lock().expect("lock").connected();
         let running = self.running.clone();
+        let cache = self.cache.clone();
         // Percorre as pastas no disco: fora das threads do runtime.
         std::thread::spawn(move || {
-            if let Some(handle) = &mount.lock().expect("lock").handle {
+            if let Some((handle, backend)) = connected {
+                apply_cloud_changes(&handle, &backend);
                 let refreshed = handle.refresh();
                 tracing::debug!(pastas = refreshed, "pastas do Explorer reativadas");
+                cache.poke();
             }
             running.store(false, Ordering::Release);
         });
@@ -71,6 +89,31 @@ impl SyncObserver for RefreshMount {
 
     fn mount_changed(&self, status: &MountStatus) {
         self.inner.mount_changed(status);
+    }
+
+    fn cache_changed(&self, status: &CacheStatus) {
+        self.inner.cache_changed(status);
+    }
+}
+
+/// O delta já está no índice: leva para os placeholders que existem no disco.
+fn apply_cloud_changes(handle: &mount::MountHandle, backend: &LibraryBackend) {
+    use mount::Backend;
+    let expected = |dir: &str| backend.list(dir);
+    match local::reconcile(handle, &expected) {
+        Ok(report) => {
+            if !report.removed.is_empty() || !report.replaced.is_empty() {
+                tracing::info!(
+                    apagados = report.removed.len(),
+                    atualizados = report.replaced.len(),
+                    "mudanças da nuvem aplicadas na pasta"
+                );
+            }
+            for path in &report.kept {
+                tracing::info!(caminho = %path, "pasta apagada na nuvem ficou por ter arquivo local");
+            }
+        }
+        Err(error) => tracing::debug!(%error, "mudanças da nuvem ficam para depois"),
     }
 }
 
@@ -96,14 +139,17 @@ impl Engine {
         observer: Arc<dyn SyncObserver>,
         default_mount_dir: PathBuf,
     ) -> Self {
-        let mount = Arc::new(Mutex::new(MountState {
-            status: MountStatus::Off,
-            handle: None,
-        }));
-        // Toda mudança no índice também reativa as pastas já abertas no Explorer.
+        let mount = Arc::new(Mutex::new(MountState::default()));
+        let cache = Arc::new(CacheService::new(
+            config.clone(),
+            index.clone(),
+            observer.clone(),
+        ));
+        // Toda mudança no índice também chega às pastas já abertas no Explorer.
         let observer: Arc<dyn SyncObserver> = Arc::new(RefreshMount {
             inner: observer,
             mount: mount.clone(),
+            cache: cache.clone(),
             running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         Self {
@@ -117,6 +163,7 @@ impl Engine {
                 index.clone(),
                 observer.clone(),
             )),
+            cache,
             observer,
             config,
             accounts,
@@ -139,20 +186,28 @@ impl Engine {
     }
 
     pub fn mount_status(&self) -> MountStatus {
-        self.mount.lock().expect("lock").status.clone()
+        self.mount
+            .lock()
+            .expect("lock")
+            .status
+            .clone()
+            .unwrap_or(MountStatus::Off)
     }
 
     /// Registra e conecta a pasta do Acervo no Explorer. Bloqueia enquanto registra; chame fora
     /// das threads do runtime. `runtime` atende os downloads pedidos pelo Windows.
     pub fn start_mount(&self, runtime: tokio::runtime::Handle, icon: String) {
         let path = self.mount_path();
-        let backend = Arc::new(LibraryBackend::new(
-            self.index.clone(),
-            self.config.clone(),
-            self.accounts.clone(),
-            self.activity.clone(),
-            runtime,
-        ));
+        let backend = Arc::new(
+            LibraryBackend::new(
+                self.index.clone(),
+                self.config.clone(),
+                self.accounts.clone(),
+                self.activity.clone(),
+                runtime,
+            )
+            .with_cache(self.cache.clone()),
+        );
         let options = mount::MountOptions {
             path: path.clone(),
             display_name: "Acervo".into(),
@@ -160,10 +215,13 @@ impl Engine {
             version: env!("CARGO_PKG_VERSION").into(),
         };
         let path_text = path.display().to_string();
-        let (status, handle) = match mount::mount(&options, backend) {
+        let (status, handle) = match mount::mount(&options, backend.clone()) {
             Ok(handle) => {
                 tracing::info!(pasta = %path_text, "pasta do Acervo conectada");
-                (MountStatus::Active { path: path_text }, Some(handle))
+                (
+                    MountStatus::Active { path: path_text },
+                    Some(Arc::new(handle)),
+                )
             }
             Err(mount::MountError::Unsupported) => (MountStatus::Unsupported, None),
             Err(error) => {
@@ -179,16 +237,75 @@ impl Engine {
         };
         {
             let mut state = self.mount.lock().expect("lock");
-            state.status = status.clone();
-            state.handle = handle;
+            state.status = Some(status.clone());
+            state.handle = handle.clone();
+            state.backend = handle.as_ref().map(|_| backend.clone());
+        }
+        if let Some(handle) = handle {
+            // O que mudou na nuvem enquanto o app estava fechado.
+            apply_cloud_changes(&handle, &backend);
+            self.cache.start(handle);
         }
         self.observer.mount_changed(&status);
     }
 
     /// Desconecta a pasta (ao sair do app). Os placeholders continuam no disco.
     pub fn stop_mount(&self) {
+        self.cache.stop();
         // Descartar o handle desconecta (no Windows).
-        let _handle = self.mount.lock().expect("lock").handle.take();
+        let mut state = self.mount.lock().expect("lock");
+        state.backend.take();
+        let _handle = state.handle.take();
+    }
+
+    fn handle(&self) -> Result<Arc<mount::MountHandle>> {
+        self.mount
+            .lock()
+            .expect("lock")
+            .handle
+            .clone()
+            .ok_or(EngineError::MountInactive)
+    }
+
+    /// "Sempre manter neste dispositivo" num item do acervo (arquivo ou pasta).
+    pub fn pin(&self, path: &str) -> Result<()> {
+        self.handle()?.pin(path);
+        Ok(())
+    }
+
+    /// "Liberar espaço" num item do acervo (arquivo ou pasta).
+    pub fn free(&self, path: &str) -> Result<()> {
+        self.handle()?.free(path);
+        Ok(())
+    }
+
+    /// Caminho de um item do acervo no disco.
+    pub fn local_path(&self, path: &str) -> PathBuf {
+        path.split('/')
+            .filter(|part| !part.is_empty())
+            .fold(self.mount_path(), |full, part| full.join(part))
+    }
+
+    /// Preenche `local` nas entradas com o que está no computador. Sem a pasta conectada, deixa
+    /// como está. Lê só atributos: não baixa nada.
+    pub fn annotate(&self, entries: &mut [LibraryEntry]) {
+        let Ok(handle) = self.handle() else { return };
+        let mut by_dir: HashMap<String, HashMap<String, mount::LocalItem>> = HashMap::new();
+        for entry in entries.iter_mut() {
+            let dir = entry
+                .path
+                .rsplit_once('/')
+                .map_or(String::new(), |(dir, _)| dir.to_owned());
+            let items = by_dir.entry(key(&dir)).or_insert_with(|| {
+                handle
+                    .scan(&dir)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|item| (key(&item.name), item))
+                    .collect()
+            });
+            entry.local = local_state(entry.is_folder, items.get(&key(&entry.name)));
+        }
     }
 
     pub fn activity_snapshot(&self) -> ActivitySnapshot {
@@ -212,18 +329,100 @@ impl Engine {
     }
 
     pub fn settings(&self) -> Settings {
+        let config = self.config.get();
         Settings {
-            sync_interval_minutes: self.config.get().sync_interval_minutes(),
+            sync_interval_minutes: config.sync_interval_minutes(),
+            cache_limit_gb: config.cache_limit_gb(),
         }
     }
 
-    /// Grava as preferências; o novo intervalo vale a partir da próxima espera.
+    /// Grava as preferências; o novo intervalo vale a partir da próxima espera, e o limite do
+    /// cache na hora.
     pub fn save_settings(&self, settings: &Settings) -> Result<Settings> {
+        let previous = self.config.get().cache_limit_gb();
         self.config.update(|config| {
             config.sync_interval_minutes = Some(settings.sync_interval_minutes.clamp(1, 24 * 60));
+            config.cache_limit_gb = Some(settings.cache_limit_gb.clamp(1, MAX_CACHE_LIMIT_GB));
             Ok(())
         })?;
         self.sync.request_sync();
+        if self.config.get().cache_limit_gb() != previous {
+            let cache = self.cache.clone();
+            std::thread::spawn(move || cache.enforce());
+        }
         Ok(self.settings())
+    }
+}
+
+/// O estado de um item a partir do que está no disco.
+fn local_state(is_folder: bool, item: Option<&mount::LocalItem>) -> Option<LocalState> {
+    let pinned = item
+        .and_then(|item| item.placeholder.as_ref())
+        .is_some_and(|state| state.pin == mount::Pin::Pinned);
+    if is_folder {
+        return pinned.then_some(LocalState::Pinned);
+    }
+    if pinned {
+        return Some(LocalState::Pinned);
+    }
+    let Some(item) = item else {
+        return Some(LocalState::Cloud);
+    };
+    Some(match &item.placeholder {
+        // Arquivo comum com o mesmo nome: está no computador.
+        None => LocalState::Local,
+        Some(state) if state.on_disk == 0 => LocalState::Cloud,
+        Some(state) if state.on_disk >= item.size => LocalState::Local,
+        Some(state) => LocalState::Partial {
+            bytes: state.on_disk,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mount::{LocalItem, Pin, PlaceholderState};
+
+    fn item(size: u64, on_disk: u64, pin: Pin) -> LocalItem {
+        LocalItem {
+            name: "a.zip".into(),
+            is_folder: false,
+            size,
+            modified_unix: None,
+            accessed_unix: None,
+            placeholder: Some(PlaceholderState {
+                blob: Vec::new(),
+                on_disk,
+                pin,
+                in_sync: true,
+            }),
+        }
+    }
+
+    #[test]
+    fn local_state_from_disk() {
+        assert_eq!(local_state(false, None), Some(LocalState::Cloud));
+        assert_eq!(
+            local_state(false, Some(&item(10, 0, Pin::Unspecified))),
+            Some(LocalState::Cloud)
+        );
+        assert_eq!(
+            local_state(false, Some(&item(10, 4, Pin::Unspecified))),
+            Some(LocalState::Partial { bytes: 4 })
+        );
+        assert_eq!(
+            local_state(false, Some(&item(10, 10, Pin::Unspecified))),
+            Some(LocalState::Local)
+        );
+        assert_eq!(
+            local_state(false, Some(&item(10, 0, Pin::Pinned))),
+            Some(LocalState::Pinned)
+        );
+        assert_eq!(local_state(true, None), None);
+        assert_eq!(
+            local_state(true, Some(&item(0, 0, Pin::Pinned))),
+            Some(LocalState::Pinned)
+        );
     }
 }

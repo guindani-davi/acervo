@@ -47,6 +47,12 @@ CREATE TABLE IF NOT EXISTS items (
 CREATE INDEX IF NOT EXISTS items_parent ON items (account_id, parent_id);
 CREATE INDEX IF NOT EXISTS items_parent_key ON items (parent_key);
 CREATE INDEX IF NOT EXISTS items_path_key ON items (path_key);
+
+-- Último download feito pelo app em cada arquivo, para liberar primeiro o usado há mais tempo.
+CREATE TABLE IF NOT EXISTS local_use (
+    path_key  TEXT PRIMARY KEY,
+    last_used INTEGER NOT NULL
+) WITHOUT ROWID;
 "#;
 
 /// De onde vem o delta: da pasta-base (o normal) ou do OneDrive inteiro (se a conta não aceitar
@@ -453,6 +459,29 @@ impl Index {
                     },
                 ))
             })?;
+            rows.collect()
+        })
+    }
+
+    // ---- Uso dos arquivos no computador (limite do cache) ----
+
+    /// O app baixou algo de `path` em `at` (segundos desde 1970).
+    pub fn touch(&self, path: &str, at: i64) -> Result<()> {
+        self.with(|conn| {
+            conn.execute(
+                "INSERT INTO local_use (path_key, last_used) VALUES (?1, ?2)
+                 ON CONFLICT (path_key) DO UPDATE SET last_used = MAX(last_used, excluded.last_used)",
+                params![key(path), at],
+            )
+            .map(drop)
+        })
+    }
+
+    /// Último download de cada caminho, pela chave de [`key`].
+    pub fn last_downloads(&self) -> Result<HashMap<String, i64>> {
+        self.with(|conn| {
+            let mut statement = conn.prepare("SELECT path_key, last_used FROM local_use")?;
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
             rows.collect()
         })
     }

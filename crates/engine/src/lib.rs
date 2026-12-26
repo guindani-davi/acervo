@@ -10,11 +10,13 @@
 
 pub mod accounts;
 pub mod activity;
+pub mod cache;
 pub mod config;
 pub mod dto;
 pub mod error;
 pub mod index;
 pub mod library;
+pub mod local;
 pub mod mount_backend;
 pub mod paths;
 pub mod runtime;

@@ -10,10 +10,16 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 mod align;
+mod inflight;
+#[cfg(windows)]
+mod local;
+mod readahead;
 #[cfg(windows)]
 mod windows;
 
 pub use align::{AlignedWriter, BLOCK, expand_range};
+pub use inflight::{Inflight, Served, Transfer};
+pub use readahead::ReadAhead;
 
 /// Um item de uma pasta, para virar placeholder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +64,40 @@ pub enum BackendError {
     Other(String),
 }
 
+/// Um item que já existe no disco, dentro da pasta do Acervo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalItem {
+    pub name: String,
+    pub is_folder: bool,
+    /// Tamanho lógico (o do arquivo na nuvem, para placeholders).
+    pub size: u64,
+    /// Segundos desde 1970 (UTC).
+    pub modified_unix: Option<i64>,
+    /// Último acesso registrado pelo Windows, se o volume registra.
+    pub accessed_unix: Option<i64>,
+    /// `None`: arquivo ou pasta comum, criado por algum programa. O Acervo nunca mexe neles.
+    pub placeholder: Option<PlaceholderState>,
+}
+
+/// O que o Windows sabe de um placeholder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceholderState {
+    pub blob: Vec<u8>,
+    /// Bytes do conteúdo que estão de fato no disco.
+    pub on_disk: u64,
+    pub pin: Pin,
+    /// Falso quando o arquivo foi alterado no computador.
+    pub in_sync: bool,
+}
+
+/// "Sempre manter neste dispositivo" (`Pinned`) e "Liberar espaço" (`Unpinned`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pin {
+    Unspecified,
+    Pinned,
+    Unpinned,
+}
+
 /// De onde vêm as pastas e os arquivos. As chamadas são bloqueantes: o Windows as faz em
 /// threads próprias.
 pub trait Backend: Send + Sync + 'static {
@@ -91,6 +131,9 @@ pub enum MountError {
     PathInUse(PathBuf),
     #[error("a pasta {path} já está registrada por outro programa ({owner})")]
     OtherProvider { path: PathBuf, owner: String },
+    /// Algum programa está com o arquivo aberto; tentar de novo depois.
+    #[error("o arquivo está em uso")]
+    InUse,
     #[error("{0}")]
     Windows(String),
 }
@@ -116,6 +159,88 @@ impl MountHandle {
             0
         }
     }
+
+    /// Itens que já existem no disco numa pasta do Acervo (`""` = raiz), sem baixar nada.
+    /// Pasta que ainda não existe no disco devolve lista vazia.
+    pub fn scan(&self, dir: &str) -> Result<Vec<LocalItem>, MountError> {
+        #[cfg(windows)]
+        {
+            local::scan(&self.path(dir))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = dir;
+            Err(MountError::Unsupported)
+        }
+    }
+
+    /// Apaga um placeholder (arquivo, ou pasta já vazia). Nunca apaga arquivo comum.
+    pub fn remove(&self, path: &str) -> Result<(), MountError> {
+        #[cfg(windows)]
+        {
+            local::remove(&self.path(path))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            Err(MountError::Unsupported)
+        }
+    }
+
+    /// O arquivo mudou na nuvem: atualiza tamanho, data e identidade, e libera a cópia local.
+    pub fn replace(&self, path: &str, entry: &Entry) -> Result<(), MountError> {
+        #[cfg(windows)]
+        {
+            let full = self.path(path);
+            if local::replace(&full, entry)? {
+                // Estava fixado: baixa a versão nova.
+                self._connection.pins.pin(full);
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (path, entry);
+            Err(MountError::Unsupported)
+        }
+    }
+
+    /// Libera a cópia local de um arquivo (limite do cache). Devolve quantos bytes saíram.
+    pub fn dehydrate(&self, path: &str) -> Result<u64, MountError> {
+        #[cfg(windows)]
+        {
+            local::dehydrate(&self.path(path))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            Err(MountError::Unsupported)
+        }
+    }
+
+    /// "Sempre manter neste dispositivo": baixa tudo em segundo plano, um arquivo por vez.
+    pub fn pin(&self, path: &str) {
+        #[cfg(windows)]
+        self._connection.pins.pin(self.path(path));
+        #[cfg(not(windows))]
+        let _ = path;
+    }
+
+    /// "Liberar espaço": apaga as cópias locais em segundo plano.
+    pub fn free(&self, path: &str) {
+        #[cfg(windows)]
+        self._connection.pins.free(self.path(path));
+        #[cfg(not(windows))]
+        let _ = path;
+    }
+
+    #[cfg(windows)]
+    fn path(&self, relative: &str) -> PathBuf {
+        relative
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .fold(self._connection.root.clone(), |path, part| path.join(part))
+    }
 }
 
 impl std::fmt::Debug for MountHandle {
@@ -135,6 +260,33 @@ pub fn mount(
         Ok(MountHandle {
             _connection: windows::connect(options, backend)?,
         })
+    }
+    #[cfg(not(windows))]
+    {
+        Err(MountError::Unsupported)
+    }
+}
+
+/// Como [`MountHandle::scan`], sem precisar da pasta conectada (para a CLI).
+#[allow(unused_variables)]
+pub fn scan_path(dir: &std::path::Path) -> Result<Vec<LocalItem>, MountError> {
+    #[cfg(windows)]
+    {
+        local::scan(dir)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(MountError::Unsupported)
+    }
+}
+
+/// Marca um item como fixado ou "liberar espaço", como o menu do Explorer. Quem baixa ou libera é
+/// o app, que precisa estar aberto.
+#[allow(unused_variables)]
+pub fn set_pin(path: &std::path::Path, pin: Pin) -> Result<(), MountError> {
+    #[cfg(windows)]
+    {
+        local::set_pin_state(path, pin)
     }
     #[cfg(not(windows))]
     {

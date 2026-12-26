@@ -1,5 +1,6 @@
 import { Component, computed, inject, signal } from '@angular/core';
 import { rxResource } from '@angular/core/rxjs-interop';
+import type { Settings } from '../../../../core/ipc/bindings/Settings';
 import { IpcError } from '../../../../core/ipc/ipc-error';
 import { SettingsTabs } from '../../../../ui/settings-tabs';
 import { ILibraryApi } from '../../data/i.library.api';
@@ -7,7 +8,10 @@ import { ILibraryApi } from '../../data/i.library.api';
 /** Opções do intervalo, em minutos. */
 const INTERVALS = [1, 5, 15, 30, 60] as const;
 
-/** Configurações › Sincronização: de quanto em quanto tempo o índice busca mudanças. */
+/**
+ * Configurações › Sincronização: de quanto em quanto tempo o índice busca mudanças e quanto
+ * espaço o cache pode ocupar no computador.
+ */
 @Component({
   selector: 'app-sync-settings',
   imports: [SettingsTabs],
@@ -32,7 +36,7 @@ const INTERVALS = [1, 5, 15, 30, 60] as const;
               [class.btn-active]="current.syncIntervalMinutes === minutes"
               [attr.aria-checked]="current.syncIntervalMinutes === minutes"
               [disabled]="saving()"
-              (click)="save(minutes)"
+              (click)="save({ syncIntervalMinutes: minutes })"
             >
               {{ minutes === 60 ? '1 h' : minutes + ' min' }}
             </button>
@@ -47,11 +51,42 @@ const INTERVALS = [1, 5, 15, 30, 60] as const;
       } @else if (!error()) {
         <div class="skeleton mt-4 h-8 w-80"></div>
       }
+    </section>
 
-      @if (error(); as error) {
-        <div class="alert alert-soft alert-error mt-4" role="alert">{{ error.message }}</div>
+    <section class="mt-10 max-w-prose" aria-labelledby="cache-title">
+      <h2 id="cache-title" class="text-base font-medium">Espaço no computador</h2>
+      <p class="text-secondary-ink mt-1 text-sm">
+        Arquivos abertos ficam no computador para abrir rápido da próxima vez. Quando passam do
+        limite, os usados há mais tempo voltam a ficar só na nuvem. Arquivos fixados não contam.
+      </p>
+
+      @if (settings(); as current) {
+        <label class="mt-4 flex items-center gap-3">
+          <span class="text-sm">Limite</span>
+          <span class="input input-sm w-36">
+            <input
+              type="number"
+              min="1"
+              step="1"
+              inputmode="numeric"
+              aria-label="Limite do cache em GB"
+              [value]="current.cacheLimitGb"
+              [disabled]="saving()"
+              (change)="saveLimit($any($event.target))"
+            />
+            <span class="text-secondary-ink">GB</span>
+          </span>
+        </label>
+      } @else if (!error()) {
+        <div class="skeleton mt-4 h-8 w-48"></div>
       }
     </section>
+
+    @if (error(); as error) {
+      <div class="alert alert-soft alert-error mt-6 max-w-prose" role="alert">
+        {{ error.message }}
+      </div>
+    }
   `,
 })
 export class SyncSettings {
@@ -72,10 +107,23 @@ export class SyncSettings {
     return (INTERVALS as readonly number[]).includes(minutes);
   }
 
-  protected save(minutes: number): void {
+  /** Valor digitado no limite: inteiro de 1 GB para cima; inválido volta ao atual. */
+  protected saveLimit(input: HTMLInputElement): void {
+    const current = this.settings();
+    const value = Math.round(Number(input.value));
+    if (!current || !Number.isFinite(value) || value < 1) {
+      input.value = String(current?.cacheLimitGb ?? '');
+      return;
+    }
+    if (value !== current.cacheLimitGb) this.save({ cacheLimitGb: value });
+  }
+
+  protected save(change: Partial<Settings>): void {
+    const current = this.settings();
+    if (!current) return;
     this.saving.set(true);
     this.saveError.set(null);
-    this.api.saveSettings({ syncIntervalMinutes: minutes }).subscribe({
+    this.api.saveSettings({ ...current, ...change }).subscribe({
       next: (settings) => {
         this.settingsResource.set(settings);
         this.saving.set(false);

@@ -22,14 +22,27 @@ async fn with_library<T: Send + 'static>(
         .map_err(Into::into)
 }
 
+/// Lista uma pasta do acervo, com o que está no computador em cada item.
 #[tauri::command]
 pub async fn library_list(app: AppHandle, path: String) -> CommandResult<LibraryListing> {
-    with_library(&app, move |library| library.list(&path)).await
+    let engine = crate::engine(&app);
+    with_library(&app, move |library| {
+        let mut listing = library.list(&path)?;
+        engine.annotate(&mut listing.entries);
+        Ok(listing)
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn library_search(app: AppHandle, query: String) -> CommandResult<SearchResults> {
-    with_library(&app, move |library| library.search(&query)).await
+    let engine = crate::engine(&app);
+    with_library(&app, move |library| {
+        let mut results = library.search(&query)?;
+        engine.annotate(&mut results.entries);
+        Ok(results)
+    })
+    .await
 }
 
 #[tauri::command]

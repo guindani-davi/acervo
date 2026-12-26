@@ -1,9 +1,20 @@
 import { DatePipe } from '@angular/common';
 import { Component, computed, effect, inject, input, signal } from '@angular/core';
 import { Router, RouterLink } from '@angular/router';
-import { LucideFile, LucideFolder, LucideSearch, LucideX } from '@lucide/angular';
+import {
+  LucideCloud,
+  LucideEllipsisVertical,
+  LucideFile,
+  LucideFolder,
+  LucideFolderOpen,
+  LucidePin,
+  LucideSearch,
+  LucideX,
+} from '@lucide/angular';
+import type { LibraryEntry } from '../../../../core/ipc/bindings/LibraryEntry';
 import { BytesPipe } from '../../../../core/formatting/bytes.pipe';
 import { AccountMarks } from '../../components/account-marks';
+import { LocalStateLabel } from '../../components/local-state-label';
 import { ExploreStore } from '../../state/explore.store';
 import { SyncStore } from '../../state/sync.store';
 
@@ -23,8 +34,13 @@ interface Crumb {
     RouterLink,
     BytesPipe,
     AccountMarks,
+    LocalStateLabel,
+    LucideCloud,
+    LucideEllipsisVertical,
     LucideFile,
     LucideFolder,
+    LucideFolderOpen,
+    LucidePin,
     LucideSearch,
     LucideX,
   ],
@@ -66,6 +82,14 @@ export class Explore {
       timer = setTimeout(() => this.navigate({ q: draft || null }), SEARCH_DEBOUNCE_MS);
       onCleanup(() => clearTimeout(timer));
     });
+  }
+
+  /** Uma ação do menu da linha: fecha o menu e repassa ao store. */
+  protected act(action: 'pin' | 'free' | 'reveal', entry: LibraryEntry, index: number): void {
+    const menu = document.getElementById(`acoes-${index}`);
+    // `hidePopover` não existe em navegadores antigos nem no jsdom dos testes.
+    if (menu && typeof menu.hidePopover === 'function') menu.hidePopover();
+    this.store[action](entry);
   }
 
   protected clearSearch(): void {

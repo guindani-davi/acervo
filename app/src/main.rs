@@ -63,6 +63,11 @@ fn main() {
             commands::mount::mount_status,
             commands::mount::activity_snapshot,
             commands::mount::open_mount_folder,
+            commands::mount::reveal_path,
+            commands::mount::cache_status,
+            commands::mount::cache_free_all,
+            commands::mount::pin_path,
+            commands::mount::free_path,
         ])
         .setup(move |app| {
             let observer = Arc::new(events::TauriObserver(app.handle().clone()));

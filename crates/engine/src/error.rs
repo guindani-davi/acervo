@@ -34,6 +34,9 @@ pub enum EngineError {
 
     #[error("a pasta {0} não existe no acervo")]
     PathNotFound(String),
+
+    #[error("a pasta do Acervo não está conectada")]
+    MountInactive,
 }
 
 impl EngineError {
@@ -52,6 +55,7 @@ impl EngineError {
             Self::Config(_) => "config",
             Self::Index(_) => "index",
             Self::PathNotFound(_) => "path_not_found",
+            Self::MountInactive => "mount_inactive",
         }
     }
 }

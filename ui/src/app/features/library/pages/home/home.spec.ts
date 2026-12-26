@@ -4,6 +4,7 @@ import { LOCALE_ID } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { LibraryFakeApi, sampleStatuses } from '../../../../testing/library.fake-api';
+import { ConfirmService } from '../../../../ui/confirm-dialog/confirm.service';
 import { ILibraryApi } from '../../data/i.library.api';
 import { SyncStore } from '../../state/sync.store';
 import { Home } from './home';
@@ -48,6 +49,27 @@ describe('Home', () => {
     )!;
     open.click();
     expect(api.folderOpens).toBe(1);
+  });
+
+  it('mostra o uso do cache e libera depois de confirmar', async () => {
+    const api = new LibraryFakeApi();
+    const { element } = await render(api);
+    const text = element.textContent!.replace(/\s+/g, ' ');
+
+    expect(text).toContain('No computador 1,2 GB de 50 GB');
+    expect(text).toContain('3 arquivos · fixados: 6,2 GB, fora do limite');
+
+    const free = [...element.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Liberar o que não está fixado'),
+    )!;
+    free.click();
+    const confirm = TestBed.inject(ConfirmService);
+    expect(confirm.request()?.message).toContain('Liberar 1,2 GB do computador?');
+    confirm.answer(true);
+    await Promise.resolve();
+
+    expect(api.cacheValue().used).toBe(0);
+    expect(api.cacheValue().pinned).toBeGreaterThan(0);
   });
 
   it('explica quando a pasta não conectou', async () => {

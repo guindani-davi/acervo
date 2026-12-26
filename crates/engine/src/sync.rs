@@ -25,6 +25,8 @@ pub trait SyncObserver: Send + Sync {
     fn activity_changed(&self) {}
     /// A pasta do Acervo conectou, desconectou ou falhou.
     fn mount_changed(&self, _status: &crate::dto::MountStatus) {}
+    /// O uso do cache local mudou (download, limite, fixar/liberar).
+    fn cache_changed(&self, _status: &crate::dto::CacheStatus) {}
 }
 
 /// Observador que não faz nada (CLI e testes).

@@ -1,5 +1,6 @@
 import { computed, DestroyRef, Injectable, inject, signal } from '@angular/core';
 import { rxResource, takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import type { CacheStatus } from '../../../core/ipc/bindings/CacheStatus';
 import type { MountStatus } from '../../../core/ipc/bindings/MountStatus';
 import type { SyncStatus } from '../../../core/ipc/bindings/SyncStatus';
 import { IpcError } from '../../../core/ipc/ipc-error';
@@ -34,6 +35,17 @@ export class SyncStore {
   });
 
   private readonly mountResource = rxResource({ stream: () => this.api.mountStatus() });
+
+  private readonly cacheOverride = signal<CacheStatus | null>(null);
+  private readonly cacheResource = rxResource({ stream: () => this.api.cacheStatus() });
+
+  /** Uso do cache local: o último evento, senão o consultado. */
+  public readonly cache = computed<CacheStatus | null>(
+    () => this.cacheOverride() ?? this.cacheResource.value() ?? null,
+  );
+  /** Aumenta quando o que está no computador muda (download, fixar, liberar). */
+  public readonly localVersion = signal(0);
+  public readonly freeingCache = signal(false);
 
   /** A pasta do Acervo no Explorer: o último evento, senão a consultada. */
   public readonly mount = computed<MountStatus | null>(
@@ -76,6 +88,13 @@ export class SyncStore {
       .libraryChanges()
       .pipe(takeUntilDestroyed(destroyRef))
       .subscribe(() => this.bump());
+    this.api
+      .cacheChanges()
+      .pipe(takeUntilDestroyed(destroyRef))
+      .subscribe((status) => {
+        this.cacheOverride.set(status);
+        this.localVersion.update((value) => value + 1);
+      });
 
     const clock = setInterval(() => this.now.set(Date.now()), CLOCK_TICK_MS);
     destroyRef.onDestroy(() => clearInterval(clock));
@@ -87,6 +106,19 @@ export class SyncStore {
 
   public syncNow(): void {
     this.api.syncNow().subscribe();
+  }
+
+  /** Libera tudo que não está fixado. */
+  public freeCache(): void {
+    this.freeingCache.set(true);
+    this.api.freeCache().subscribe({
+      next: (status) => {
+        this.cacheOverride.set(status);
+        this.localVersion.update((value) => value + 1);
+        this.freeingCache.set(false);
+      },
+      error: () => this.freeingCache.set(false),
+    });
   }
 
   /** Recarrega tudo (depois de conectar ou desconectar uma conta). */

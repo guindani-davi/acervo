@@ -23,8 +23,18 @@ export class ExploreStore {
   public readonly query = signal('');
   public readonly isSearching = computed(() => this.query().trim().length > 0);
 
+  /** Aumenta depois de fixar/liberar, para mostrar o novo estado. */
+  private readonly refresh = signal(0);
+  public readonly actionError = signal<IpcError | null>(null);
+
   private readonly viewResource = rxResource({
-    params: () => ({ path: this.path(), query: this.query().trim(), version: this.sync.version() }),
+    params: () => ({
+      path: this.path(),
+      query: this.query().trim(),
+      version: this.sync.version(),
+      local: this.sync.localVersion(),
+      refresh: this.refresh(),
+    }),
     stream: ({ params }): Observable<View> =>
       params.query
         ? this.api.search(params.query)
@@ -41,4 +51,33 @@ export class ExploreStore {
     const error = this.viewResource.error();
     return error ? IpcError.from(error) : null;
   });
+
+  /** A pasta do Acervo está conectada: só aí dá para fixar e liberar. */
+  public readonly canManage = computed(() => this.sync.mount()?.kind === 'active');
+
+  public pin(entry: LibraryEntry): void {
+    this.run(this.api.pin(entry.path));
+  }
+
+  public free(entry: LibraryEntry): void {
+    this.run(this.api.free(entry.path));
+  }
+
+  public reveal(entry: LibraryEntry): void {
+    this.api.reveal(entry.path, entry.isFolder).subscribe({
+      error: (error: unknown) => this.actionError.set(IpcError.from(error)),
+    });
+  }
+
+  /** Fixar e liberar rodam em segundo plano no Rust: recarrega logo depois para mostrar o pin. */
+  private run(action: Observable<void>): void {
+    this.actionError.set(null);
+    action.subscribe({
+      next: () => setTimeout(() => this.refresh.update((value) => value + 1), REFRESH_AFTER_MS),
+      error: (error: unknown) => this.actionError.set(IpcError.from(error)),
+    });
+  }
 }
+
+/** Espera antes de recarregar depois de fixar/liberar (o Rust marca o pin em segundo plano). */
+const REFRESH_AFTER_MS = 700;

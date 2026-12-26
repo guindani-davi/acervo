@@ -173,6 +173,46 @@ pub struct LibraryEntry {
     pub accounts: Vec<String>,
     /// O mesmo caminho existe como arquivo em mais de uma conta.
     pub collision: bool,
+    /// O que está no computador. `null` quando a pasta do Acervo não está ativa, e em pastas
+    /// que não estão fixadas.
+    pub local: Option<LocalState>,
+}
+
+/// Quanto de um item está no computador.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[ts(export)]
+pub enum LocalState {
+    /// Só na nuvem: abre baixando.
+    Cloud,
+    /// Parte do arquivo já foi baixada (o que algum programa leu).
+    Partial {
+        #[ts(type = "number")]
+        bytes: u64,
+    },
+    /// Inteiro no computador, sujeito ao limite do cache.
+    Local,
+    /// "Sempre manter neste dispositivo".
+    Pinned,
+}
+
+/// Uso do cache local, para o Início.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CacheStatus {
+    /// A pasta do Acervo está ativa (fora dela não há cache).
+    pub active: bool,
+    /// O que conta para o limite (arquivos não fixados).
+    #[ts(type = "number")]
+    pub used: u64,
+    #[ts(type = "number")]
+    pub pinned: u64,
+    #[ts(type = "number")]
+    pub limit: u64,
+    /// Arquivos com algum conteúdo no computador.
+    #[ts(type = "number")]
+    pub files: u64,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -267,6 +307,8 @@ pub struct AccountOverview {
 #[ts(export)]
 pub struct Settings {
     pub sync_interval_minutes: u32,
+    /// Limite do cache local, em GB.
+    pub cache_limit_gb: u32,
 }
 
 // ---- Fase 2: pasta no Explorer e atividade ----

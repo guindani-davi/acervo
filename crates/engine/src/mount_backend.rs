@@ -12,6 +12,7 @@ use url::Url;
 
 use crate::accounts::AccountService;
 use crate::activity::{ActivityLog, NewTransfer};
+use crate::cache::CacheService;
 use crate::config::ConfigStore;
 use crate::error::EngineError;
 use crate::index::{Index, key};
@@ -57,6 +58,8 @@ pub struct LibraryBackend {
     config: Arc<ConfigStore>,
     accounts: Arc<AccountService>,
     activity: Arc<ActivityLog>,
+    /// Registra o uso de cada arquivo baixado (limite do cache).
+    cache: Option<Arc<CacheService>>,
     runtime: Handle,
     links: Mutex<HashMap<(String, String), Link>>,
 }
@@ -74,9 +77,15 @@ impl LibraryBackend {
             config,
             accounts,
             activity,
+            cache: None,
             runtime,
             links: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn with_cache(mut self, cache: Arc<CacheService>) -> Self {
+        self.cache = Some(cache);
+        self
     }
 
     async fn link(
@@ -296,12 +305,22 @@ impl Backend for LibraryBackend {
             },
         ));
         // Cancelada não é erro: o programa fechou o arquivo antes do fim do pedido.
-        let error = match &result {
-            Err(BackendError::Cancelled) | Ok(()) => None,
-            Err(error) => Some(error.to_string()),
-        };
+        let error = error_kind(&result).map(ToString::to_string);
+        if error.is_none()
+            && let Some(cache) = &self.cache
+        {
+            cache.record_download(&request.path);
+        }
         self.activity.finish(id, error);
         result
+    }
+}
+
+/// `None` quando algo foi baixado (terminou ou foi interrompido ao fechar o arquivo).
+fn error_kind(result: &Result<(), BackendError>) -> Option<&BackendError> {
+    match result {
+        Ok(()) | Err(BackendError::Cancelled) => None,
+        Err(error) => Some(error),
     }
 }
 

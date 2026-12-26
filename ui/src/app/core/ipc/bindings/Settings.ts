@@ -3,4 +3,8 @@
 /**
  * Preferências editáveis em Configurações.
  */
-export type Settings = { syncIntervalMinutes: number, };
+export type Settings = { syncIntervalMinutes: number, 
+/**
+ * Limite do cache local, em GB.
+ */
+cacheLimitGb: number, };

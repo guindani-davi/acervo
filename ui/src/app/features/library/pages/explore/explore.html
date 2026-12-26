@@ -58,6 +58,10 @@
   </nav>
 }
 
+@if (store.actionError(); as error) {
+  <div class="alert alert-soft alert-error mt-6" role="alert">{{ error.message }}</div>
+}
+
 @if (store.error(); as error) {
   <div
     class="alert alert-soft mt-6"
@@ -98,7 +102,13 @@
           <th>Nome</th>
           <th class="w-24">Contas</th>
           <th class="text-right">Tamanho</th>
+          @if (store.canManage()) {
+            <th class="hidden sm:table-cell">No computador</th>
+          }
           <th class="hidden md:table-cell">Alterado em</th>
+          @if (store.canManage()) {
+            <th class="w-10"><span class="sr-only">Ações</span></th>
+          }
         </tr>
       </thead>
       <tbody>
@@ -141,9 +151,56 @@
               <app-account-marks [accounts]="store.accounts()" [ids]="entry.accounts" />
             </td>
             <td class="figure whitespace-nowrap text-right">{{ entry.size | bytes }}</td>
+            @if (store.canManage()) {
+              <td class="hidden sm:table-cell">
+                <app-local-state-label [state]="entry.local" />
+              </td>
+            }
             <td class="text-muted hidden whitespace-nowrap md:table-cell">
               {{ entry.modifiedAt | date: 'dd/MM/yyyy' }}
             </td>
+            @if (store.canManage()) {
+              <td class="px-2">
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs btn-square"
+                  [attr.popovertarget]="'acoes-' + $index"
+                  [style.anchor-name]="'--acoes-' + $index"
+                  [attr.aria-label]="'Ações para ' + entry.name"
+                >
+                  <svg lucideEllipsisVertical></svg>
+                </button>
+                <ul
+                  popover
+                  [id]="'acoes-' + $index"
+                  [style.position-anchor]="'--acoes-' + $index"
+                  class="dropdown dropdown-end menu w-64 rounded-box border border-base-300 bg-base-100 p-1 shadow-sm"
+                >
+                  @if (entry.local?.kind !== 'pinned') {
+                    <li>
+                      <button type="button" (click)="act('pin', entry, $index)">
+                        <svg lucidePin></svg>
+                        Sempre manter no computador
+                      </button>
+                    </li>
+                  }
+                  @if (entry.isFolder || entry.local?.kind !== 'cloud') {
+                    <li>
+                      <button type="button" (click)="act('free', entry, $index)">
+                        <svg lucideCloud></svg>
+                        Liberar espaço
+                      </button>
+                    </li>
+                  }
+                  <li>
+                    <button type="button" (click)="act('reveal', entry, $index)">
+                      <svg lucideFolderOpen></svg>
+                      Mostrar no Explorer
+                    </button>
+                  </li>
+                </ul>
+              </td>
+            }
           </tr>
         }
       </tbody>

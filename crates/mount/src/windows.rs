@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use cloud_filter::error::{CResult, CloudErrorKind};
-use cloud_filter::filter::{Request, SyncFilter, info, ticket};
+use cloud_filter::filter::{Request, StateWatchEvent, SyncFilter, info, ticket};
 use cloud_filter::metadata::Metadata;
 use cloud_filter::placeholder::{Placeholder, UpdateOptions};
 use cloud_filter::placeholder_create_info::PlaceholderCreateInfo;
@@ -17,16 +17,14 @@ use cloud_filter::root::{
 use cloud_filter::utility::WriteAt;
 use nt_time::FileTime;
 
+use crate::local::Pins;
 use crate::{
-    AlignedWriter, Backend, BackendError, Entry, MountError, MountOptions, ReadRequest,
-    expand_range,
+    AlignedWriter, BLOCK, Backend, BackendError, Entry, Inflight, MountError, MountOptions,
+    ReadAhead, ReadRequest, Served,
 };
 
 /// Nome do provedor no registro do Windows.
 const PROVIDER_NAME: &str = "Acervo";
-
-/// Leitura antecipada mínima: o Windows pede blocos pequenos, a rede prefere pedidos grandes.
-const READ_AHEAD: u64 = 4 << 20;
 
 /// De quanto em quanto os dados baixados são entregues ao Windows.
 const WRITE_CHUNK: usize = 1 << 20;
@@ -45,7 +43,7 @@ fn root_id() -> Result<SyncRootId, MountError> {
         .build())
 }
 
-fn windows_error(error: impl std::fmt::Display) -> MountError {
+pub(crate) fn windows_error(error: impl std::fmt::Display) -> MountError {
     MountError::Windows(error.to_string())
 }
 
@@ -170,6 +168,7 @@ fn enable_population(dir: &Path) -> std::io::Result<()> {
 /// A conexão vive numa thread própria e termina quando o [`Connected`] é descartado.
 pub(crate) struct Connected {
     pub(crate) root: PathBuf,
+    pub(crate) pins: Arc<Pins>,
     stop: Option<mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -191,6 +190,8 @@ pub(crate) fn connect(
     register(options, &id)?;
 
     let root = options.path.clone();
+    let pins = Arc::new(Pins::start(root.clone(), backend.clone()).map_err(windows_error)?);
+    let filter_pins = pins.clone();
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), MountError>>();
     let thread = std::thread::Builder::new()
@@ -199,7 +200,10 @@ pub(crate) fn connect(
             let filter = AcervoFilter {
                 root: root.clone(),
                 backend,
+                pins: filter_pins,
                 failures: Default::default(),
+                readahead: Default::default(),
+                inflight: Default::default(),
             };
             match Session::new().connect(&root, filter) {
                 Ok(connection) => {
@@ -222,8 +226,15 @@ pub(crate) fn connect(
     // Corrige pastas que ficaram marcadas como completas numa execução anterior.
     let refreshed = refresh(&options.path);
     tracing::info!(pastas = refreshed, "pasta do Acervo conectada");
+    // Pins marcados enquanto o app estava fechado: percorre o disco numa thread à parte.
+    let recheck_pins = pins.clone();
+    let recheck_root = options.path.clone();
+    let _ = std::thread::Builder::new()
+        .name("acervo-pins-recheck".into())
+        .spawn(move || recheck_pins.recheck(&recheck_root));
     Ok(Connected {
         root: options.path.clone(),
+        pins,
         stop: Some(stop_tx),
         thread: Some(thread),
     })
@@ -232,8 +243,13 @@ pub(crate) fn connect(
 struct AcervoFilter {
     root: PathBuf,
     backend: Arc<dyn Backend>,
+    pins: Arc<Pins>,
     /// Última vez que a falha de cada arquivo foi para o log.
     failures: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    /// Leitura antecipada por arquivo: cresce em leitura sequencial.
+    readahead: std::sync::Mutex<ReadAhead>,
+    /// Downloads em andamento, para um pedido não baixar de novo o que outro está baixando.
+    inflight: Inflight,
 }
 
 impl AcervoFilter {
@@ -247,6 +263,73 @@ impl AcervoFilter {
         }
         logged.insert(path.to_owned(), now);
         true
+    }
+
+    /// Baixa `wanted` (com leitura antecipada) e entrega ao Windows, deixando os bytes à vista
+    /// de outros pedidos do mesmo arquivo enquanto chegam.
+    fn download(
+        &self,
+        request: &Request,
+        ticket: &ticket::FetchData,
+        file: i64,
+        wanted: std::ops::Range<u64>,
+    ) -> CResult<()> {
+        let file_size = request.file_size();
+        let range = self.readahead.lock().expect("lock").plan(
+            file,
+            wanted.clone(),
+            file_size,
+            std::time::Instant::now(),
+        );
+        let read = ReadRequest {
+            blob: request.file_blob().to_vec(),
+            path: self.relative(&request.path()),
+            file_size,
+            range: range.clone(),
+            required: wanted,
+            process: request.process().map(|process| {
+                process
+                    .path()
+                    .and_then(|path| {
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                    })
+                    .unwrap_or_else(|| process.name().to_string_lossy().into_owned())
+            }),
+        };
+
+        let total = range.end - range.start;
+        // Só trechos de leitura antecipada ficam à vista de outros pedidos (os bytes ficam na
+        // memória até o fim). Um download do arquivo inteiro (fixar) vai direto para o disco.
+        let transfer = (total <= crate::readahead::MAX)
+            .then(|| self.inflight.begin(file, range.start, range.end, file_size));
+        let mut writer = AlignedWriter::new(range.start, WRITE_CHUNK, |data: &[u8], offset| {
+            ticket.write_at(data, offset).map_err(|error| {
+                tracing::debug!(%error, offset, "o Windows recusou os dados (leitura cancelada?)");
+                BackendError::Cancelled
+            })?;
+            if let Some(transfer) = &transfer {
+                transfer.push(data);
+            }
+            let _ = ticket.report_progress(total, offset + data.len() as u64 - range.start);
+            Ok(())
+        });
+        let result = self
+            .backend
+            .read(&read, &mut |data| writer.write(data))
+            .and_then(|()| writer.finish().map(drop));
+        if let Some(transfer) = transfer {
+            transfer.finish(result.is_ok());
+            self.inflight.end(file, &transfer);
+        }
+        result.map_err(|error| {
+            // Cancelada = o programa fechou o arquivo; não é falha. O Windows repete leituras com
+            // falha várias vezes por segundo: uma linha por arquivo e minuto.
+            if !matches!(error, BackendError::Cancelled) && self.should_log(&read.path) {
+                tracing::warn!(arquivo = %read.path, %error, "leitura falhou");
+            }
+            cloud_error(error)
+        })
     }
 
     fn relative(&self, path: &Path) -> String {
@@ -270,21 +353,24 @@ fn cloud_error(error: BackendError) -> CloudErrorKind {
     }
 }
 
-fn placeholder(entry: Entry) -> PlaceholderCreateInfo {
+pub(crate) fn metadata(entry: &Entry) -> Metadata {
     let written = entry
         .modified_unix
         .and_then(|seconds| FileTime::from_unix_time_secs(seconds).ok())
         .unwrap_or(FileTime::NT_TIME_EPOCH);
-    let metadata = if entry.is_folder {
+    if entry.is_folder {
         Metadata::directory()
     } else {
         Metadata::file().size(entry.size)
     }
     .created(written)
     .written(written)
-    .changed(written);
+    .changed(written)
+}
+
+pub(crate) fn placeholder(entry: Entry) -> PlaceholderCreateInfo {
     PlaceholderCreateInfo::new(&entry.name)
-        .metadata(metadata)
+        .metadata(metadata(&entry))
         .mark_in_sync()
         .blob(entry.blob)
 }
@@ -343,45 +429,35 @@ impl SyncFilter for AcervoFilter {
     ) -> CResult<()> {
         let required = info.required_file_range();
         let file_size = request.file_size();
-        let range = expand_range(required.clone(), file_size, READ_AHEAD);
-        let read = ReadRequest {
-            blob: request.file_blob().to_vec(),
-            path: self.relative(&request.path()),
-            file_size,
-            range: range.clone(),
-            required,
-            process: request.process().map(|process| {
-                process
-                    .path()
-                    .and_then(|path| {
-                        path.file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
+        let file = request.file_id();
+        // O que precisa ser entregue, em blocos inteiros (exigência do Windows).
+        let need_end = required
+            .end
+            .div_ceil(BLOCK)
+            .saturating_mul(BLOCK)
+            .min(file_size);
+        let mut position = required.start / BLOCK * BLOCK;
+        while position < need_end {
+            // Outro pedido já está baixando este trecho: espera os bytes e entrega da memória.
+            if let Some(transfer) = self.inflight.covering(file, position) {
+                let until = need_end.min(transfer.end);
+                let served = transfer.serve(position, until, &mut |data, offset| {
+                    ticket.write_at(data, offset).map_err(|error| {
+                        tracing::debug!(%error, offset, "o Windows recusou os dados (leitura cancelada?)");
                     })
-                    .unwrap_or_else(|| process.name().to_string_lossy().into_owned())
-            }),
-        };
-
-        let total = range.end - range.start;
-        let mut writer = AlignedWriter::new(range.start, WRITE_CHUNK, |data: &[u8], offset| {
-            ticket.write_at(data, offset).map_err(|error| {
-                tracing::debug!(%error, offset, "o Windows recusou os dados (leitura cancelada?)");
-                BackendError::Cancelled
-            })?;
-            let _ = ticket.report_progress(total, offset + data.len() as u64 - range.start);
-            Ok(())
-        });
-        let result = self
-            .backend
-            .read(&read, &mut |data| writer.write(data))
-            .and_then(|()| writer.finish().map(drop));
-        result.map_err(|error| {
-            // Cancelada = o programa fechou o arquivo; não é falha. O Windows repete leituras com
-            // falha várias vezes por segundo: uma linha por arquivo e minuto.
-            if !matches!(error, BackendError::Cancelled) && self.should_log(&read.path) {
-                tracing::warn!(arquivo = %read.path, %error, "leitura falhou");
+                });
+                match served {
+                    Ok(()) => position = until,
+                    Err(Served::Cancelled) => return Err(CloudErrorKind::RequestCancelled),
+                    // O download parou no meio: o resto é baixado aqui.
+                    Err(Served::Stopped { from }) => position = from,
+                }
+                continue;
             }
-            cloud_error(error)
-        })
+            self.download(&request, &ticket, file, position..need_end)?;
+            position = need_end;
+        }
+        Ok(())
     }
 
     fn dehydrate(
@@ -392,5 +468,31 @@ impl SyncFilter for AcervoFilter {
     ) -> CResult<()> {
         // "Liberar espaço" no Explorer: o arquivo volta a ficar só na nuvem.
         ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
+    }
+
+    fn delete(&self, request: Request, ticket: ticket::Delete, _info: info::Delete) -> CResult<()> {
+        // O próprio Acervo apaga o que sumiu da nuvem. Apagar pelo Explorer só na fase 4
+        // (escrita): por enquanto, recusado.
+        let own = request
+            .process()
+            .is_some_and(|process| process.id() == std::process::id());
+        if own {
+            ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
+        } else {
+            Err(CloudErrorKind::NotSupported)
+        }
+    }
+
+    fn state_changed(&self, event: StateWatchEvent) {
+        match event {
+            StateWatchEvent::Changed(paths) => {
+                for path in paths {
+                    self.pins.changed(&path);
+                }
+            }
+            StateWatchEvent::Stopped(error) => {
+                tracing::warn!(%error, "parou de observar a pasta (fixar/liberar pelo Explorer)");
+            }
+        }
     }
 }

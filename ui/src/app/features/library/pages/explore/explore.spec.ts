@@ -61,6 +61,64 @@ describe('Explore', () => {
     expect(names(element)[0]).toBe('Pokémon Legends Arceus.nspjogos/switch');
   });
 
+  it('mostra o que está no computador em cada arquivo', async () => {
+    const { fixture, element } = setup({ path: 'jogos/ps2' });
+    await settle(fixture);
+
+    const states = [...element.querySelectorAll('app-local-state-label')].map((label) =>
+      label.textContent?.replace(/\s+/g, ' ').trim(),
+    );
+    expect(states).toEqual(['Só na nuvem', 'Só na nuvem', 'Parcial · 1,2 GB', 'Só na nuvem']);
+  });
+
+  it('fixa um arquivo pelo menu da linha', async () => {
+    vi.useFakeTimers();
+    try {
+      const api = new LibraryFakeApi();
+      TestBed.configureTestingModule({
+        providers: [provideRouter([]), { provide: ILibraryApi, useValue: api }, SyncStore],
+      });
+      const fixture = TestBed.createComponent(Explore);
+      fixture.componentRef.setInput('path', 'jogos/ps2');
+      for (let round = 0; round < 3; round += 1) {
+        await vi.advanceTimersByTimeAsync(1000);
+        fixture.detectChanges();
+      }
+      const element = fixture.nativeElement as HTMLElement;
+
+      const pin = [...element.querySelectorAll<HTMLButtonElement>('[popover] button')].find(
+        (button) => button.textContent?.includes('Sempre manter'),
+      )!;
+      pin.click();
+      for (let round = 0; round < 3; round += 1) {
+        await vi.advanceTimersByTimeAsync(1000);
+        fixture.detectChanges();
+      }
+
+      expect(api.local.get('jogos/ps2/007 - agent under fire (usa).7z')).toEqual({
+        kind: 'pinned',
+      });
+      expect(element.querySelector('app-local-state-label')?.textContent).toContain('Fixado');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('esconde a coluna e as ações sem a pasta do Acervo', async () => {
+    const api = new LibraryFakeApi();
+    api.mount = { kind: 'unsupported' };
+    TestBed.configureTestingModule({
+      providers: [provideRouter([]), { provide: ILibraryApi, useValue: api }, SyncStore],
+    });
+    const fixture = TestBed.createComponent(Explore);
+    fixture.componentRef.setInput('path', 'jogos/ps2');
+    await settle(fixture);
+    const element = fixture.nativeElement as HTMLElement;
+
+    expect(element.textContent).not.toContain('No computador');
+    expect(element.querySelector('[popover]')).toBeNull();
+  });
+
   it('avisa quando a pasta não existe', async () => {
     const { fixture, element } = setup({ path: 'nada' });
     await settle(fixture);

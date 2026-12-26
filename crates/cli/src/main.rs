@@ -48,6 +48,12 @@ enum Command {
     Mount,
     /// Desfaz o registro da pasta do Acervo no Windows
     Unmount,
+    /// Quanto do acervo está no computador, e o limite do cache
+    Cache,
+    /// "Sempre manter neste dispositivo" (caminho relativo ao acervo; o app baixa se estiver aberto)
+    Fixar { path: String },
+    /// "Liberar espaço" (caminho relativo ao acervo; o app libera se estiver aberto)
+    Liberar { path: String },
 }
 
 /// Mostra o andamento da sincronização no terminal.
@@ -197,6 +203,37 @@ async fn run(cli: Cli) -> Result<(), EngineError> {
             mount::unregister(&engine.mount_path())
                 .map_err(|error| EngineError::Config(error.to_string()))?;
             println!("Registro desfeito. Arquivos baixados continuam na pasta.");
+        }
+        Command::Cache => {
+            let fs = engine::local::OfflineFs {
+                root: engine.mount_path(),
+            };
+            let downloads = engine.index.last_downloads()?;
+            let mut files = engine::local::cached_files(&fs, &downloads);
+            let usage = engine::local::usage(&files);
+            let limit = engine.config.get().cache_limit_bytes();
+            println!(
+                "Cache: {} de {} · fixados: {} · {} arquivos no computador",
+                format_size(usage.cached),
+                format_size(limit),
+                format_size(usage.pinned),
+                usage.files
+            );
+            files.sort_by_key(|file| std::cmp::Reverse(file.on_disk));
+            for file in files.iter().take(20) {
+                let mark = if file.pinned { "  (fixado)" } else { "" };
+                println!("{:>10}  {}{mark}", format_size(file.on_disk), file.path);
+            }
+        }
+        Command::Fixar { path } => {
+            mount::set_pin(&engine.local_path(&path), mount::Pin::Pinned)
+                .map_err(|error| EngineError::Config(error.to_string()))?;
+            println!("Marcado para ficar no computador. O Acervo baixa enquanto estiver aberto.");
+        }
+        Command::Liberar { path } => {
+            mount::set_pin(&engine.local_path(&path), mount::Pin::Unpinned)
+                .map_err(|error| EngineError::Config(error.to_string()))?;
+            println!("Marcado para liberar espaço. O Acervo libera enquanto estiver aberto.");
         }
         Command::Stats => {
             let overview = engine.library.overview()?;

@@ -13,6 +13,12 @@ pub const DEFAULT_BASE_FOLDER: &str = "Acervo";
 /// Intervalo padrão entre sincronizações, em minutos.
 pub const DEFAULT_SYNC_INTERVAL_MINUTES: u32 = 5;
 
+/// Limite padrão do cache local, em GB.
+pub const DEFAULT_CACHE_LIMIT_GB: u32 = 50;
+
+/// Maior limite aceito, em GB.
+pub const MAX_CACHE_LIMIT_GB: u32 = 100_000;
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct AppConfig {
@@ -25,6 +31,9 @@ pub struct AppConfig {
     /// Onde fica a pasta do Acervo no Windows (`None` = `%USERPROFILE%\Acervo`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount_path: Option<PathBuf>,
+    /// Limite do cache local, em GB (`None` = padrão). Arquivos fixados não contam.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_limit_gb: Option<u32>,
     #[serde(default, rename = "account")]
     pub accounts: Vec<AccountRecord>,
 }
@@ -34,6 +43,17 @@ impl AppConfig {
         self.sync_interval_minutes
             .unwrap_or(DEFAULT_SYNC_INTERVAL_MINUTES)
             .clamp(1, 24 * 60)
+    }
+
+    pub fn cache_limit_gb(&self) -> u32 {
+        self.cache_limit_gb
+            .unwrap_or(DEFAULT_CACHE_LIMIT_GB)
+            .clamp(1, MAX_CACHE_LIMIT_GB)
+    }
+
+    /// O limite em bytes (GB de 1024³, como o Windows e a interface mostram).
+    pub fn cache_limit_bytes(&self) -> u64 {
+        u64::from(self.cache_limit_gb()) << 30
     }
 }
 
@@ -145,6 +165,7 @@ mod tests {
             client_id: None,
             sync_interval_minutes: Some(10),
             mount_path: None,
+            cache_limit_gb: Some(80),
             accounts: vec![AccountRecord {
                 id: "u1".into(),
                 email: "a@outlook.com".into(),
@@ -166,6 +187,15 @@ mod tests {
         assert_eq!(config.sync_interval_minutes(), 5);
         config.sync_interval_minutes = Some(0);
         assert_eq!(config.sync_interval_minutes(), 1);
+    }
+
+    #[test]
+    fn cache_limit_has_default_and_limits() {
+        let mut config = AppConfig::default();
+        assert_eq!(config.cache_limit_gb(), 50);
+        assert_eq!(config.cache_limit_bytes(), 50 << 30);
+        config.cache_limit_gb = Some(0);
+        assert_eq!(config.cache_limit_gb(), 1);
     }
 
     #[test]
