@@ -23,6 +23,8 @@ import { formatBytes } from '../../../core/formatting/bytes';
         }
         {{ text() }}
       </span>
+    } @else {
+      <span class="text-muted text-sm" title="Sem informação para este item">—</span>
     }
   `,
 })

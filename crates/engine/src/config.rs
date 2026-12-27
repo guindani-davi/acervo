@@ -37,6 +37,9 @@ pub struct AppConfig {
     /// Padrões de arquivos que ficam só no computador (`None` = os padrões do app).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignore: Option<Vec<String>>,
+    /// Abre o Acervo na bandeja quando o Windows inicia (`None` = sim).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_with_windows: Option<bool>,
     #[serde(default, rename = "account")]
     pub accounts: Vec<AccountRecord>,
 }
@@ -52,6 +55,10 @@ impl AppConfig {
         self.cache_limit_gb
             .unwrap_or(DEFAULT_CACHE_LIMIT_GB)
             .clamp(1, MAX_CACHE_LIMIT_GB)
+    }
+
+    pub fn start_with_windows(&self) -> bool {
+        self.start_with_windows.unwrap_or(true)
     }
 
     /// Padrões ignorados pela escrita.
@@ -181,6 +188,7 @@ mod tests {
             mount_path: None,
             cache_limit_gb: Some(80),
             ignore: Some(vec!["*.nsp".into(), "*.iso".into()]),
+            start_with_windows: Some(false),
             accounts: vec![AccountRecord {
                 id: "u1".into(),
                 email: "a@outlook.com".into(),

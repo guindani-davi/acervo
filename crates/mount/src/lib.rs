@@ -164,6 +164,9 @@ pub struct MountOptions {
     /// Ícone, no formato `C:\caminho\acervo.exe,0`.
     pub icon: String,
     pub version: String,
+    /// A pasta já foi do Acervo (o registro foi desfeito, por exemplo ao desinstalar): pode
+    /// ter arquivos e ser registrada de novo.
+    pub was_ours: bool,
 }
 
 #[derive(Debug, thiserror::Error)]

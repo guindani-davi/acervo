@@ -34,8 +34,10 @@ mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam
   e alterados, renomear/mover e apagar (com trava de exclusão em massa e lista de ignorados).
   Testada no Windows (criar, alterar, 25 MB em blocos, renomear/mover, apagar, Lixeira, trava em
   massa com `acervo-cli fila confirmar|restaurar`) e no OneDrive real (`acervo-cli teste-escrita`).
-- Próxima: fase 5 (acabamento: instalador com a exclusão do Defender, iniciar com o Windows,
-  unslop nas telas).
+- Fase 5 feita (`docs/PLANO.md` §5.6): iniciar com o Windows, bandeja com pausar, instalador com
+  a exclusão do Defender e desinstalação que desfaz a pasta (`acervo.exe --uninstall`), passada da
+  unslop nas telas. Testados no Windows: instalar por cima, desinstalar e reinstalar. Falta o
+  usuário ver a pergunta do Defender (só aparece com clique) e a bandeja.
 
 ## Estrutura
 
@@ -123,6 +125,13 @@ mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam
 - Neste Windows o `cargo` não está no PATH de shells antigos: prefixar `C:\Users\Davi\.cargo\bin`.
 - `prettier --write` numa pasta troca CRLF por LF em arquivos que não mudaram: rodar só nos
   arquivos alterados, ou desfazer depois os que não aparecem no `git diff`.
+- O instalador do Tauri roda o desinstalador da versão antiga ao atualizar ou reinstalar. Os
+  ganchos de desinstalar (`app/windows/hooks.nsh`) só agem quando `$EXEDIR != $INSTDIR` e sem
+  `/UPDATE`; senão cada atualização desfaria a pasta.
+- Desfazer o registro da pasta apaga o que estava só na nuvem e deixa pastas e arquivos baixados
+  como comuns. Registrar de novo exige reconhecer a pasta (`index.meta("mount_path")`) e religar
+  pastas e arquivos (`WriteService::reclaim_folders`) antes de o Windows listar, ou a população
+  esbarra em "arquivo já existente" e a escrita reenviaria tudo como conflito.
 - Notas de comportamento da Cloud Files API, testadas pelos autores da `cloud-filter`, estão no
   repositório `ho-229/cloud-filter-rs` (`tests/behavior/lifecycle.md` e
   `examples/cloud-mirror/DESIGN.md`).

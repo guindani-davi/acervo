@@ -7,9 +7,8 @@ O plano completo está em [docs/PLANO.md](docs/PLANO.md).
 
 ## Situação
 
-Fase 0: login das contas (OAuth com PKCE, tokens no Gerenciador de Credenciais do Windows), tela
-Contas com espaço e situação de cada conta, e navegação pela pasta `Acervo/` de cada uma direto do
-OneDrive. A pasta unificada no Windows começa na fase 2.
+Fases 0 a 5 prontas (tabela na seção 7 do plano): contas, índice, pasta sob demanda no Explorer,
+cache com fixar/liberar, escrita para a nuvem, instalador e iniciar com o Windows.
 
 ## Estrutura
 
@@ -45,6 +44,16 @@ npm run build
 
 O instalador fica em `target/release/bundle/nsis/`. O CI também gera o instalador a cada push e
 o publica como artefato da execução (`acervo-instalador-windows`).
+
+O instalador é por usuário (sem administrador). Na primeira instalação ele pergunta se exclui a
+pasta Acervo do Windows Defender: sem isso, todo arquivo aberto é baixado inteiro (`docs/PLANO.md`
+§5.4), e o Windows pede permissão de administrador só para esse passo. Desinstalar desfaz a pasta
+no Explorer e tira o app da inicialização; os arquivos baixados ficam na pasta, e a configuração
+e as contas ficam a menos que "apagar dados" seja marcado. Instalar de novo religa a pasta sem
+reenviar nada.
+
+O app abre com o Windows, só na bandeja (Configurações › Sincronização). Pela bandeja dá para
+abrir a pasta e pausar a sincronização; a dica do ícone mostra a situação.
 
 ## Só a interface, no navegador
 
@@ -99,7 +108,8 @@ OneDrive faz com a dele. Cada subpasta é preenchida quando é aberta, a partir 
 arquivo, o app baixa só o trecho pedido, com pelo menos 4 MB de leitura antecipada. A tela
 Atividade mostra quanto cada programa baixou.
 
-- Na primeira vez, a pasta precisa estar vazia ou não existir.
+- Na primeira vez, a pasta precisa estar vazia ou não existir. Uma pasta que já foi do Acervo
+  (depois de desinstalar ou de `acervo-cli unmount`) é aceita de volta.
 - Outro lugar: `mount-path = 'D:\Acervo'` no `config.toml`. Na próxima abertura, o registro
   antigo é desfeito e o novo é criado.
 - Para tirar a pasta do Windows, feche o app e rode `acervo-cli unmount`. O que não estava baixado

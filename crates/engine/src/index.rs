@@ -82,6 +82,12 @@ CREATE TABLE IF NOT EXISTS local_use (
     path_key  TEXT PRIMARY KEY,
     last_used INTEGER NOT NULL
 ) WITHOUT ROWID;
+
+-- Valores soltos do app (ex.: a última pasta registrada no Windows).
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+) WITHOUT ROWID;
 "#;
 
 /// De onde vem o delta: da pasta-base (o normal) ou do OneDrive inteiro (se a conta não aceitar
@@ -814,6 +820,27 @@ impl Index {
         })
     }
 
+    /// Um valor solto do app.
+    pub fn meta(&self, name: &str) -> Result<Option<String>> {
+        self.with(|conn| {
+            conn.query_row("SELECT value FROM meta WHERE key = ?1", [name], |row| {
+                row.get(0)
+            })
+            .optional()
+        })
+    }
+
+    pub fn set_meta(&self, name: &str, value: &str) -> Result<()> {
+        self.with(|conn| {
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                [name, value],
+            )
+            .map(drop)
+        })
+    }
+
     /// Último download de cada caminho, pela chave de [`key`].
     pub fn last_downloads(&self) -> Result<HashMap<String, i64>> {
         self.with(|conn| {
@@ -1179,5 +1206,14 @@ mod tests {
         assert_eq!(index.saved_upload("filmes/x.bin").unwrap(), Some(upload));
         index.forget_upload("filmes/x.bin").unwrap();
         assert_eq!(index.saved_upload("filmes/x.bin").unwrap(), None);
+    }
+
+    #[test]
+    fn meta_keeps_the_last_value() {
+        let index = Index::open_in_memory().unwrap();
+        assert_eq!(index.meta("mount_path").unwrap(), None);
+        index.set_meta("mount_path", "C:\\A").unwrap();
+        index.set_meta("mount_path", "C:\\B").unwrap();
+        assert_eq!(index.meta("mount_path").unwrap().as_deref(), Some("C:\\B"));
     }
 }

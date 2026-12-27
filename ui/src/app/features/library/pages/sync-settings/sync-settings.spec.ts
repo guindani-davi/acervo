@@ -41,6 +41,18 @@ describe('SyncSettings', () => {
     expect(api.settingsValue.cacheLimitGb).toBe(50);
   });
 
+  it('liga e desliga o iniciar com o Windows', async () => {
+    const { api, fixture, element } = await render();
+    const toggle = element.querySelector<HTMLInputElement>('input[type=checkbox]')!;
+    expect(toggle.checked).toBe(true);
+
+    toggle.checked = false;
+    toggle.dispatchEvent(new Event('change'));
+    await fixture.whenStable();
+
+    expect(api.settingsValue).toMatchObject({ startWithWindows: false, cacheLimitGb: 50 });
+  });
+
   it('troca o intervalo mantendo o limite', async () => {
     const { api, fixture, element } = await render();
     const fifteen = [...element.querySelectorAll('button')].find(

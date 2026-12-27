@@ -266,6 +266,7 @@ export class LibraryFakeApi extends ILibraryApi {
     syncIntervalMinutes: 5,
     cacheLimitGb: 50,
     ignore: [...DEFAULT_IGNORE],
+    startWithWindows: true,
   };
   public write: WriteStatus = sampleWrite();
   public accountList: AccountSummary[] = sampleAccounts();
@@ -371,6 +372,7 @@ export class LibraryFakeApi extends ILibraryApi {
         .map((pattern) => pattern.trim())
         .filter((pattern) => pattern && !seen.has(pattern.toLowerCase()))
         .filter((pattern) => seen.add(pattern.toLowerCase())),
+      startWithWindows: settings.startWithWindows,
     };
     this.cacheEvents.next(this.cacheValue());
     return this.reply(this.settingsValue);

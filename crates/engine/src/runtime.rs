@@ -125,6 +125,9 @@ fn apply_cloud_changes(handle: &mount::MountHandle, backend: &LibraryBackend) {
     }
 }
 
+/// Última pasta registrada no Windows, para reconhecê-la depois de um registro desfeito.
+const MOUNT_PATH_KEY: &str = "mount_path";
+
 impl Engine {
     /// Os serviços reais: configuração e índice nas pastas do sistema, tokens no cofre.
     pub fn for_system(paths: &AppPaths, observer: Arc<dyn SyncObserver>) -> Result<Self> {
@@ -202,6 +205,26 @@ impl Engine {
             .unwrap_or_else(|| self.default_mount_dir.clone())
     }
 
+    /// A pasta já foi registrada pelo Acervo. Sem a marca (versões antigas), vale se tudo o que
+    /// está na raiz também está no índice.
+    fn was_ours(&self, path: &std::path::Path) -> bool {
+        match self.index.meta(MOUNT_PATH_KEY) {
+            Ok(Some(saved)) => saved.eq_ignore_ascii_case(&path.display().to_string()),
+            _ => std::fs::read_dir(path).is_ok_and(|entries| {
+                let names: Vec<String> = entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect();
+                !names.is_empty()
+                    && names.iter().all(|name| {
+                        self.index
+                            .items_at(name)
+                            .is_ok_and(|items| !items.is_empty())
+                    })
+            }),
+        }
+    }
+
     pub fn mount_status(&self) -> MountStatus {
         self.mount
             .lock()
@@ -231,11 +254,15 @@ impl Engine {
             display_name: "Acervo".into(),
             icon,
             version: env!("CARGO_PKG_VERSION").into(),
+            was_ours: self.was_ours(&path),
         };
         let path_text = path.display().to_string();
         let (status, handle) = match mount::mount(&options, backend.clone()) {
             Ok(handle) => {
                 tracing::info!(pasta = %path_text, "pasta do Acervo conectada");
+                if let Err(error) = self.index.set_meta(MOUNT_PATH_KEY, &path_text) {
+                    tracing::warn!(%error, "não guardou a pasta registrada");
+                }
                 (
                     MountStatus::Active { path: path_text },
                     Some(Arc::new(handle)),
@@ -354,6 +381,7 @@ impl Engine {
             sync_interval_minutes: config.sync_interval_minutes(),
             cache_limit_gb: config.cache_limit_gb(),
             ignore: config.ignore_patterns(),
+            start_with_windows: config.start_with_windows(),
         }
     }
 
@@ -365,6 +393,7 @@ impl Engine {
             config.sync_interval_minutes = Some(settings.sync_interval_minutes.clamp(1, 24 * 60));
             config.cache_limit_gb = Some(settings.cache_limit_gb.clamp(1, MAX_CACHE_LIMIT_GB));
             config.ignore = Some(normalize_patterns(&settings.ignore));
+            config.start_with_windows = Some(settings.start_with_windows);
             Ok(())
         })?;
         self.sync.request_sync();
@@ -377,6 +406,18 @@ impl Engine {
 }
 
 impl Engine {
+    /// Pausa a sincronização: o índice não busca mudanças e nada sobe para a nuvem. Os arquivos
+    /// continuam abrindo. Não fica gravado: abrir o app de novo retoma.
+    pub fn set_paused(&self, paused: bool) {
+        self.sync.set_paused(paused);
+        self.writer.set_paused(paused);
+        tracing::info!(paused, "sincronização pausada/retomada");
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.sync.is_paused()
+    }
+
     pub fn write_status(&self) -> WriteStatus {
         self.writer.status()
     }

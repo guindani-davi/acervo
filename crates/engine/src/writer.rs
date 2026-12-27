@@ -80,6 +80,8 @@ struct State {
     library_dirty: bool,
     /// Muda a cada `start`, para uma thread antiga saber que deve parar.
     generation: u64,
+    /// Pausado pela bandeja: as mudanças se acumulam e nada vai para a nuvem.
+    paused: bool,
 }
 
 #[derive(Clone)]
@@ -475,6 +477,12 @@ impl WriteService {
 
     // ---- Estado para a interface ----
 
+    /// Pausa ou retoma o envio para a nuvem. Leituras continuam normais.
+    pub fn set_paused(&self, paused: bool) {
+        self.state.lock().expect("lock").paused = paused;
+        self.wake.notify_all();
+    }
+
     pub fn status(&self) -> WriteStatus {
         let ops = self.index.ops().unwrap_or_default();
         let state = self.state.lock().expect("lock");
@@ -577,6 +585,7 @@ impl WriteService {
         let Some(running) = self.running(generation) else {
             return;
         };
+        self.reclaim_folders(&running);
         let found = local_changes(running.handle.as_ref(), &self.ignore_list());
         if !found.is_empty() {
             tracing::info!(
@@ -599,7 +608,8 @@ impl WriteService {
             let Some(running) = self.running(generation) else {
                 return;
             };
-            let worked = self.tick(&running);
+            let paused = self.state.lock().expect("lock").paused;
+            let worked = !paused && self.tick(&running);
             if worked {
                 continue;
             }
@@ -703,10 +713,105 @@ impl WriteService {
             return Ok(());
         }
         match &item.placeholder {
+            None if self.reclaim_file(running, path, &item)? => Ok(()),
             None => self.upload_new(running, path, &item),
             Some(state) if !state.in_sync => self.upload_changed(running, path, &item),
             Some(_) => Ok(()),
         }
+    }
+
+    /// Depois de um registro desfeito (desinstalar, `acervo-cli unmount`), as pastas e os
+    /// arquivos baixados viram comuns. Pastas que o índice conhece voltam a ser placeholders,
+    /// de cima para baixo, junto com os arquivos baixados de cada uma. Só no fim o Windows volta
+    /// a pedir o conteúdo delas: antes, os itens da nuvem esbarrariam nos arquivos comuns.
+    fn reclaim_folders(&self, running: &Running) {
+        let mut pending = vec![String::new()];
+        let mut reclaimed = Vec::new();
+        let mut files = 0;
+        while let Some(dir) = pending.pop() {
+            let Ok(children) = running.handle.scan(&dir) else {
+                continue;
+            };
+            let dir_reclaimed = reclaimed.contains(&dir);
+            for child in children {
+                let path = join(&dir, &child.name);
+                if !child.is_folder {
+                    // Arquivos das pastas religadas agora (os outros passam pela fila).
+                    if dir_reclaimed
+                        && child.placeholder.is_none()
+                        && !self.ignore_list().is_ignored(&path)
+                        && matches!(self.reclaim_file(running, &path, &child), Ok(true))
+                    {
+                        files += 1;
+                    }
+                    continue;
+                }
+                if child.placeholder.is_some() {
+                    pending.push(path);
+                    continue;
+                }
+                let known = self
+                    .index
+                    .items_at(&path)
+                    .is_ok_and(|items| items.iter().any(|item| item.is_folder));
+                if !known {
+                    continue;
+                }
+                match running.handle.convert(&path, &folder_entry(&child.name)) {
+                    Ok(()) => {
+                        reclaimed.push(path.clone());
+                        pending.push(path);
+                    }
+                    Err(error) => {
+                        tracing::warn!(caminho = %path, %error, "pasta não voltou a ser do Acervo")
+                    }
+                }
+            }
+        }
+        if reclaimed.is_empty() {
+            return;
+        }
+        for path in &reclaimed {
+            running.handle.refresh_dir(path);
+        }
+        running.handle.refresh_dir("");
+        tracing::info!(
+            pastas = reclaimed.len(),
+            arquivos = files,
+            "pastas religadas ao Acervo"
+        );
+    }
+
+    /// Arquivo comum igual ao item da nuvem no mesmo caminho (mesmo tamanho e mesma data, como
+    /// fica um arquivo baixado pelo app): volta a ser placeholder sincronizado, sem enviar nada.
+    fn reclaim_file(
+        &self,
+        running: &Running,
+        path: &str,
+        local: &LocalItem,
+    ) -> Result<bool, Failure> {
+        let items = self.index.items_at(path).map_err(Failure::from)?;
+        let mut files = items.into_iter().filter(|item| !item.is_folder);
+        let (Some(item), None) = (files.next(), files.next()) else {
+            return Ok(false);
+        };
+        let modified = item.modified_at.as_deref().and_then(parse_rfc3339);
+        if item.size != local.size || modified.is_none() || modified != local.modified_unix {
+            return Ok(false);
+        }
+        let entry = Entry {
+            name: item.name.clone(),
+            is_folder: false,
+            size: item.size,
+            modified_unix: modified,
+            blob: encode_blob(&item.account_id, &item.id, modified),
+        };
+        running
+            .handle
+            .convert(path, &entry)
+            .map_err(Failure::from)?;
+        tracing::info!(caminho = path, "arquivo baixado religado ao item da nuvem");
+        Ok(true)
     }
 
     /// Espaço livre de uma conta (guardado por um minuto).

@@ -1,12 +1,12 @@
 import { Component, computed, input, output } from '@angular/core';
-import { LucideFolderOpen, LucideLogIn, LucideUnlink } from '@lucide/angular';
+import { LucideFolderOpen, LucideLogIn, LucideLogOut } from '@lucide/angular';
 import { BytesPipe } from '../../../../core/formatting/bytes.pipe';
 import type { AccountSummary } from '../../../../core/ipc/bindings/AccountSummary';
 
 /** Uma conta: e-mail, situação, espaço usado e ações. */
 @Component({
   selector: 'app-account-card',
-  imports: [BytesPipe, LucideFolderOpen, LucideLogIn, LucideUnlink],
+  imports: [BytesPipe, LucideFolderOpen, LucideLogIn, LucideLogOut],
   template: `
     <article class="card border border-base-300 bg-base-100">
       <div class="card-body gap-4">
@@ -37,14 +37,20 @@ import type { AccountSummary } from '../../../../core/ipc/bindings/AccountSummar
 
         @if (account().quota; as quota) {
           <div>
-            <progress
-              class="progress h-2 w-full"
-              [class.progress-warning]="usage() >= 0.95"
-              [class.progress-primary]="usage() < 0.95"
-              [value]="quota.used"
-              [max]="quota.total"
+            <div
+              class="bg-base-content/10 h-2 w-full overflow-hidden rounded-full"
+              role="progressbar"
+              [attr.aria-valuenow]="quota.used"
+              aria-valuemin="0"
+              [attr.aria-valuemax]="quota.total"
               [attr.aria-label]="'Espaço usado em ' + account().email"
-            ></progress>
+            >
+              <div
+                class="h-full rounded-full"
+                [class]="usage() >= 0.95 ? 'bg-warning' : swatch()"
+                [style.width.%]="usage() * 100"
+              ></div>
+            </div>
             <p class="mt-1 flex justify-between text-sm">
               <span class="tabular-nums"
                 >{{ quota.used | bytes }} de {{ quota.total | bytes }}</span
@@ -75,7 +81,7 @@ import type { AccountSummary } from '../../../../core/ipc/bindings/AccountSummar
             class="btn btn-ghost btn-sm text-secondary-ink transition-colors hover:text-error"
             (click)="disconnect.emit()"
           >
-            <svg lucideUnlink></svg>
+            <svg lucideLogOut></svg>
             Desconectar
           </button>
         </footer>
@@ -86,7 +92,7 @@ import type { AccountSummary } from '../../../../core/ipc/bindings/AccountSummar
 export class AccountCard {
   public readonly account = input.required<AccountSummary>();
   /** Classe de cor da conta, a mesma da barra do acervo. */
-  public readonly swatch = input('bg-base-content/80');
+  public readonly swatch = input('bg-primary');
   public readonly browse = output();
   public readonly reconnect = output();
   public readonly disconnect = output();

@@ -72,5 +72,7 @@ pub fn get_settings(app: AppHandle) -> Settings {
 
 #[tauri::command]
 pub fn save_settings(app: AppHandle, settings: Settings) -> CommandResult<Settings> {
-    Ok(crate::engine(&app).save_settings(&settings)?)
+    let saved = crate::engine(&app).save_settings(&settings)?;
+    crate::autostart::apply(saved.start_with_windows);
+    Ok(saved)
 }

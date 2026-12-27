@@ -1,32 +1,32 @@
 <div class="flex flex-wrap items-end justify-between gap-4">
-  <div>
+  <div class="min-w-0">
     <h1 class="text-2xl font-medium">Início</h1>
-    <p class="text-secondary-ink mt-1 text-sm">
-      As pastas Acervo de todas as contas, lidas do índice neste computador
-    </p>
+    @if (activePath(); as path) {
+      <p class="text-secondary-ink mt-1 truncate text-sm">
+        As pastas Acervo de todas as contas em <span class="figure">{{ path }}</span>
+      </p>
+    } @else {
+      <p class="text-secondary-ink mt-1 text-sm">
+        As pastas Acervo de todas as contas, lidas do índice neste computador
+      </p>
+    }
   </div>
-  <button type="button" class="btn btn-sm" [disabled]="sync.isSyncing()" (click)="sync.syncNow()">
-    <svg lucideRefreshCw></svg>
-    Sincronizar agora
-  </button>
+  <div class="flex shrink-0 gap-2">
+    @if (activePath()) {
+      <button type="button" class="btn btn-sm" (click)="sync.openMountFolder()">
+        <svg lucideFolderOpen></svg>
+        Abrir no Explorer
+      </button>
+    }
+    <button type="button" class="btn btn-sm" [disabled]="sync.isSyncing()" (click)="sync.syncNow()">
+      <svg lucideRefreshCw></svg>
+      Sincronizar agora
+    </button>
+  </div>
 </div>
 
 @if (sync.mount(); as mount) {
   @switch (mount.kind) {
-    @case ('active') {
-      <div
-        class="mt-8 flex flex-wrap items-center justify-between gap-4 rounded-box border border-base-300 bg-base-100 p-5"
-      >
-        <div class="min-w-0">
-          <p class="text-secondary-ink text-sm">Pasta no Windows</p>
-          <p class="figure mt-1 truncate">{{ mount.path }}</p>
-        </div>
-        <button type="button" class="btn btn-sm" (click)="sync.openMountFolder()">
-          <svg lucideFolderOpen></svg>
-          Abrir no Explorer
-        </button>
-      </div>
-    }
     @case ('error') {
       <div class="alert alert-soft alert-warning mt-8" role="alert">
         <div>
@@ -58,19 +58,19 @@
           <div class="flex shrink-0 gap-2">
             <button
               type="button"
-              class="btn btn-sm"
-              [disabled]="sync.answeringDeletes()"
-              (click)="sync.answerDeletes(false)"
-            >
-              Restaurar
-            </button>
-            <button
-              type="button"
-              class="btn btn-sm btn-warning"
+              class="btn btn-sm btn-ghost text-error"
               [disabled]="sync.answeringDeletes()"
               (click)="confirmDeletes(heldFiles(write.held))"
             >
               Apagar na nuvem
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-neutral"
+              [disabled]="sync.answeringDeletes()"
+              (click)="sync.answerDeletes(false)"
+            >
+              Restaurar
             </button>
           </div>
         </div>
@@ -97,26 +97,22 @@
 }
 
 @if (sync.overview(); as overview) {
-  <dl class="mt-8 grid grid-cols-1 gap-4 sm:grid-cols-3">
-    <div class="rounded-box border border-base-300 bg-base-100 p-5">
+  <div
+    class="mt-8 flex flex-wrap items-end justify-between gap-x-8 gap-y-2 rounded-box border border-base-300 bg-base-100 p-5"
+  >
+    <dl>
       <dt class="text-secondary-ink text-sm">Tamanho do acervo</dt>
       <dd class="mt-1 text-3xl font-medium tabular-nums">{{ overview.size | bytes }}</dd>
-    </div>
-    <div class="rounded-box border border-base-300 bg-base-100 p-5">
-      <dt class="text-secondary-ink text-sm">Arquivos</dt>
-      <dd class="mt-1 text-3xl font-medium tabular-nums">{{ overview.files | number }}</dd>
-    </div>
-    <div class="rounded-box border border-base-300 bg-base-100 p-5">
-      <dt class="text-secondary-ink text-sm">Pastas</dt>
-      <dd class="mt-1 text-3xl font-medium tabular-nums">{{ overview.folders | number }}</dd>
-    </div>
-  </dl>
-} @else if (sync.overviewLoading()) {
-  <div class="mt-8 grid grid-cols-1 gap-4 sm:grid-cols-3" aria-busy="true">
-    <div class="skeleton h-24"></div>
-    <div class="skeleton h-24"></div>
-    <div class="skeleton h-24"></div>
+    </dl>
+    <p class="text-secondary-ink text-sm">
+      <span class="figure text-base-content">{{ overview.files | number }}</span>
+      {{ overview.files === 1 ? 'arquivo' : 'arquivos' }} ·
+      <span class="figure text-base-content">{{ overview.folders | number }}</span>
+      {{ overview.folders === 1 ? 'pasta' : 'pastas' }}
+    </p>
   </div>
+} @else if (sync.overviewLoading()) {
+  <div class="skeleton mt-8 h-24" aria-busy="true"></div>
 }
 
 @if (sync.cache(); as cache) {

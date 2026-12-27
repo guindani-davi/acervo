@@ -28,6 +28,11 @@ export class Home {
   protected readonly sync = inject(SyncStore);
   private readonly confirm = inject(ConfirmService);
   protected readonly swatchFor = swatchFor;
+  /** A pasta no Windows, quando está conectada (vai no cabeçalho). */
+  protected readonly activePath = computed(() => {
+    const mount = this.sync.mount();
+    return mount?.kind === 'active' ? mount.path : null;
+  });
 
   /** Linhas por conta: números do índice com a situação da sincronização. */
   protected readonly rows = computed(() => {

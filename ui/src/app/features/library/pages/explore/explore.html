@@ -34,13 +34,17 @@
     }
   </p>
 } @else {
-  <nav class="breadcrumbs mt-3 text-sm" aria-label="Caminho">
+  <nav class="breadcrumbs text-secondary-ink mt-3 text-sm" aria-label="Caminho">
     <ul>
       <li>
         @if (crumbs().length === 0) {
-          <span class="figure">Acervo</span>
+          <span class="figure inline-flex items-center gap-2"
+            ><svg lucideFolderOpen class="size-4" aria-hidden="true"></svg>Acervo</span
+          >
         } @else {
-          <a class="figure" [routerLink]="[]" [queryParams]="{}">Acervo</a>
+          <a class="figure inline-flex items-center gap-2" [routerLink]="[]" [queryParams]="{}"
+            ><svg lucideFolderOpen class="size-4" aria-hidden="true"></svg>Acervo</a
+          >
         }
       </li>
       @for (crumb of crumbs(); track crumb.path; let last = $last) {

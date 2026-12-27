@@ -7,6 +7,7 @@ name = "acervo"
 version = "0.1.0"
 dependencies = [
  "engine",
+ "mount",
  "open",
  "serde",
  "tauri",
@@ -15,6 +16,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows-registry",
 ]
 
 [[package]]

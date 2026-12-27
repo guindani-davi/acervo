@@ -488,6 +488,36 @@ no teste:
   "(conflito PC)" e a da nuvem voltou com o nome original. Fica para o usuário escolher qual
   manter.
 
+### 5.6 Acabamento (fase 5)
+
+- **Iniciar com o Windows:** `start-with-windows` no `config.toml` (padrão: ligado), editável em
+  Configurações › Sincronização. O app instalado grava `HKCU\...\Run\Acervo` com
+  `acervo.exe --minimized` (abre só na bandeja) a cada abertura e ao salvar; a versão de
+  desenvolvimento nunca se registra (`app/src/autostart.rs`).
+- **Bandeja:** Abrir o Acervo, Abrir pasta Acervo, Pausar/Retomar sincronização e Sair. A dica do
+  ícone mostra primeiro o que pede atenção (conta sem login, exclusões esperando, erro, envios,
+  buscando mudanças, tudo sincronizado). Pausar para o delta e a fila de escrita; leituras seguem
+  normais. A pausa não fica gravada.
+- **Instalador** (NSIS por usuário, ganchos em `app/windows/hooks.nsh`):
+  - ao instalar (não em atualização nem em modo silencioso), pergunta uma vez se exclui
+    `%USERPROFILE%\Acervo` do Defender; se sim, roda `Add-MpPreference` com elevação;
+  - ao desinstalar, fecha o app, roda `acervo.exe --uninstall` (desfaz o registro da pasta e tira
+    da inicialização; com "apagar dados", também apaga os tokens do cofre) e oferece tirar a
+    exclusão do Defender. Com "apagar dados", remove `%APPDATA%\Acervo` e
+    `%LOCALAPPDATA%\Acervo\data`. A pasta Acervo com os arquivos baixados fica;
+  - o instalador do Tauri roda o desinstalador antigo ao atualizar/reinstalar, da própria pasta do
+    app (`$EXEDIR == $INSTDIR`) ou com `/UPDATE`: nesses casos os ganchos não fazem nada.
+- **Registro desfeito e refeito:** desfazer o registro (desinstalar, `acervo-cli unmount`) apaga do
+  disco o que estava só na nuvem e transforma pastas e arquivos baixados em comuns. Ao registrar de
+  novo, o app reconhece a pasta (guarda a última pasta registrada no índice; sem essa marca, vale
+  se tudo o que está na raiz também está no índice) e religa pastas conhecidas e arquivos iguais ao
+  item da nuvem (mesmo tamanho e mesma data) antes de o Windows listar as pastas, sem reenviar
+  nada. Testado no Windows: 8 pastas e 74 arquivos religados, nenhum envio.
+- **Unslop:** cores das contas (primary, secondary, accent, info) iguais em marcadores, barra do
+  acervo e cards; opção escolhida visível nos seletores em grupo; Início com a pasta no cabeçalho,
+  resumo do acervo numa linha e "Restaurar" como ação principal das exclusões; Explorar com o
+  caminho a partir de "Acervo" e "—" quando não há estado; barras finas na Atividade.
+
 ## 6. Servidor Ubuntu (Jellyfin, música)
 
 **Recomendação: no servidor, use rclone e não o Acervo, pelo menos por
@@ -571,7 +601,7 @@ exigiria listar centenas de milhares de itens a cada visita.
 | **2. Montagem só leitura (MVP)** ✔ no Windows: pastas aparecem, um `.zip` abre pelo Explorer e o RetroArch roda pela pasta. Eden não abre `.nsz` (§5.4) | sync root, placeholders populados sob demanda e **hidratação parcial por intervalo**. **Aqui o RetroArch já funciona** (escaneamento manual). Tela **Atividade**. Medir quanto RetroArch/Eden leem. | Windows |
 | **3. Cache e pin** ✔ no Windows: fixar/liberar (Explorer, Explorar e CLI), cache medido e limite liberando os usados há mais tempo. Delta nos placeholders coberto por testes, sem teste real com mudança na nuvem | limite de cache configurável na tela Configurações (50 GB padrão), ações de fixar/liberar no Explorar, com remoção dos menos usados, pin/unpin, status no Explorer, delta aplicado nos placeholders | Windows |
 | **4. Escrita** ✔ no Windows: criar, alterar, arquivo grande, renomear, mover, apagar, Lixeira e trava de exclusão em massa (§5.5) | criar/renomear/apagar local → nuvem, placement por espaço livre | Windows |
-| **5. Acabamento** | iniciar com o Windows, instalador, passes do unslop | Windows |
+| **5. Acabamento** ✔ no Windows: iniciar com o Windows, instalar por cima, desinstalar e reinstalar religando a pasta (§5.6). Falta ver a pergunta do Defender e a bandeja com clique | iniciar com o Windows, instalador, passes do unslop | Windows |
 
 Em paralelo, e independente: montar o servidor com rclone (§6).
 

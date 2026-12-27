@@ -1,9 +1,11 @@
 // Sem janela de console no Windows em release.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod commands;
 mod events;
 mod tray;
+mod uninstall;
 mod window;
 
 use std::sync::Arc;
@@ -37,6 +39,12 @@ fn init_logging(paths: &AppPaths) {
 fn main() {
     let paths = AppPaths::system().expect("pasta de configuração do usuário");
     init_logging(&paths);
+
+    // Chamado pelo desinstalador: desfaz a pasta e sai, sem abrir nada.
+    if std::env::args().any(|arg| arg == "--uninstall") {
+        let purge = std::env::args().any(|arg| arg == "--purge");
+        std::process::exit(uninstall::run(&paths, purge));
+    }
 
     // `--minimized`: ao iniciar com o Windows, fica só na bandeja.
     let start_minimized = std::env::args().any(|arg| arg == "--minimized");
@@ -78,6 +86,7 @@ fn main() {
             // Sincroniza ao abrir e depois a cada intervalo, enquanto o app estiver na bandeja.
             tauri::async_runtime::spawn(engine.sync.clone().run());
             start_mount(&engine);
+            autostart::apply(engine.settings().start_with_windows);
             app.manage(engine);
             tray::create(app.handle())?;
             if !start_minimized {

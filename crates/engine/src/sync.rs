@@ -50,6 +50,8 @@ pub struct SyncService {
     statuses: Mutex<HashMap<String, SyncState>>,
     running: Mutex<HashSet<String>>,
     wake: Notify,
+    /// Pausado pela bandeja: o índice para de buscar mudanças.
+    paused: std::sync::atomic::AtomicBool,
 }
 
 /// Resultado de uma conta, para decidir o estado final.
@@ -73,6 +75,7 @@ impl SyncService {
             statuses: Mutex::new(HashMap::new()),
             running: Mutex::new(HashSet::new()),
             wake: Notify::new(),
+            paused: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -80,13 +83,28 @@ impl SyncService {
     /// [`Self::request_sync`]) e repete.
     pub async fn run(self: Arc<Self>) {
         loop {
-            self.sync_all().await;
+            if !self.is_paused() {
+                self.sync_all().await;
+            }
             let minutes = self.config.get().sync_interval_minutes();
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_secs(u64::from(minutes) * 60)) => {}
                 () = self.wake.notified() => {}
             }
         }
+    }
+
+    /// Pausa ou retoma a busca de mudanças. Retomar já sincroniza.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused
+            .store(paused, std::sync::atomic::Ordering::Relaxed);
+        if !paused {
+            self.request_sync();
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Pede uma sincronização agora (o laço de [`Self::run`] acorda).

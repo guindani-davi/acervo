@@ -18,6 +18,7 @@ impl SyncObserver for TauriObserver {
         if let Err(error) = self.0.emit(SYNC_STATUS, status) {
             tracing::debug!(%error, "evento de sincronização não enviado");
         }
+        crate::tray::refresh(&self.0);
     }
 
     fn library_changed(&self) {
@@ -48,5 +49,6 @@ impl SyncObserver for TauriObserver {
         if let Err(error) = self.0.emit(WRITE_STATUS, status) {
             tracing::debug!(%error, "evento da escrita não enviado");
         }
+        crate::tray::refresh(&self.0);
     }
 }

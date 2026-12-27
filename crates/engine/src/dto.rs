@@ -312,6 +312,13 @@ pub struct Settings {
     /// Padrões de arquivos que ficam só no computador (um por item, com `*` e `?`).
     #[serde(default)]
     pub ignore: Vec<String>,
+    /// Abre o Acervo na bandeja quando o Windows inicia.
+    #[serde(default = "yes")]
+    pub start_with_windows: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 // ---- Fase 2: pasta no Explorer e atividade ----

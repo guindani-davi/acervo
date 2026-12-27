@@ -11,4 +11,8 @@ cacheLimitGb: number,
 /**
  * Padrões de arquivos que ficam só no computador (um por item, com `*` e `?`).
  */
-ignore: Array<string>, };
+ignore: Array<string>, 
+/**
+ * Abre o Acervo na bandeja quando o Windows inicia.
+ */
+startWithWindows: boolean, };

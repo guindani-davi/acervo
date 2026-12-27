@@ -99,8 +99,11 @@ fn register(options: &MountOptions, id: &SyncRootId) -> Result<(), MountError> {
             .map_err(windows_error)?
             .next()
             .is_none();
-        if !empty {
+        if !empty && !options.was_ours {
             return Err(MountError::PathInUse(options.path.clone()));
+        }
+        if !empty {
+            tracing::info!(pasta = %options.path.display(), "registrando de novo a pasta que já era do Acervo");
         }
     } else {
         std::fs::create_dir_all(&options.path).map_err(windows_error)?;
@@ -131,12 +134,21 @@ pub(crate) fn unregister(path: &Path) -> Result<(), MountError> {
 /// isso reativa o pedido: na próxima vez que alguém abrir a pasta, os itens que faltam são
 /// criados. Listar as pastas daqui não dispara pedidos, porque o Windows ignora as listagens
 /// feitas pelo próprio provedor.
+/// `ERROR_NOT_A_CLOUD_FILE`, como aparece na mensagem do erro.
+const NOT_A_CLOUD_FILE: &str = "0x80070178";
+
 pub(crate) fn refresh(root: &Path) -> usize {
     let mut pending = vec![root.to_path_buf()];
     let mut refreshed = 0;
     while let Some(dir) = pending.pop() {
         match enable_population(&dir) {
             Ok(()) => refreshed += 1,
+            // Pasta comum (criada no computador, ou ainda não religada depois de um registro
+            // desfeito): nada dentro dela é do Windows pedir.
+            Err(error) if error.to_string().contains(NOT_A_CLOUD_FILE) => {
+                tracing::debug!(pasta = %dir.display(), "pasta comum, sem reativar");
+                continue;
+            }
             Err(error) => tracing::warn!(pasta = %dir.display(), %error, "não reativou a pasta"),
         }
         let Ok(children) = std::fs::read_dir(&dir) else {

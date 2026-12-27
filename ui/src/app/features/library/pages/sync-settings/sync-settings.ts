@@ -20,7 +20,28 @@ const INTERVALS = [1, 5, 15, 30, 60] as const;
     <h1 class="text-2xl font-medium">Configurações</h1>
     <app-settings-tabs class="mt-4 block" />
 
-    <section class="mt-8 max-w-prose" aria-labelledby="interval-title">
+    <section class="mt-8 max-w-prose" aria-labelledby="startup-title">
+      <h2 id="startup-title" class="text-base font-medium">Ao entrar no Windows</h2>
+      @if (settings(); as current) {
+        <label class="mt-3 flex items-center gap-3">
+          <input
+            type="checkbox"
+            class="toggle toggle-sm"
+            [checked]="current.startWithWindows"
+            [disabled]="saving()"
+            (change)="save({ startWithWindows: $any($event.target).checked })"
+          />
+          <span class="text-sm">Abrir o Acervo na bandeja</span>
+        </label>
+        <p class="text-secondary-ink mt-1 text-sm">
+          Sem o Acervo aberto, os arquivos que estão só na nuvem não abrem.
+        </p>
+      } @else if (!error()) {
+        <div class="skeleton mt-3 h-6 w-56"></div>
+      }
+    </section>
+
+    <section class="mt-10 max-w-prose" aria-labelledby="interval-title">
       <h2 id="interval-title" class="text-base font-medium">Buscar mudanças no OneDrive</h2>
       <p class="text-secondary-ink mt-1 text-sm">
         Com o Acervo aberto ou na bandeja, o índice pergunta a cada conta o que mudou desde a última
