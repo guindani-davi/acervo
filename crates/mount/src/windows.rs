@@ -20,7 +20,7 @@ use nt_time::FileTime;
 use crate::local::Pins;
 use crate::{
     AlignedWriter, BLOCK, Backend, BackendError, Entry, Inflight, MountError, MountOptions,
-    ReadAhead, ReadRequest, Served,
+    ReadAhead, ReadRequest, RenameTarget, Served,
 };
 
 /// Nome do provedor no registro do Windows.
@@ -151,7 +151,7 @@ pub(crate) fn refresh(root: &Path) -> usize {
     refreshed
 }
 
-fn enable_population(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn enable_population(dir: &Path) -> std::io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
     // Sem acesso a dados (não dispara download) e com BACKUP_SEMANTICS (abre pastas).
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -343,12 +343,29 @@ impl AcervoFilter {
     }
 }
 
+/// O pedido veio do próprio Acervo (apagar o que sumiu da nuvem, por exemplo).
+fn is_own(request: &Request) -> bool {
+    request
+        .process()
+        .is_some_and(|process| process.id() == std::process::id())
+}
+
+/// `C:\$Recycle.Bin\S-1-5-...\$R0A1B2C.zip`.
+fn is_recycle_bin(path: &Path) -> bool {
+    path.components().any(|part| {
+        part.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("$Recycle.Bin")
+    })
+}
+
 fn cloud_error(error: BackendError) -> CloudErrorKind {
     match error {
         BackendError::NotFound | BackendError::Changed => CloudErrorKind::NotInSync,
         BackendError::Network(_) => CloudErrorKind::NetworkUnavailable,
         BackendError::NeedsLogin => CloudErrorKind::AuthenticationFailed,
         BackendError::Cancelled => CloudErrorKind::RequestCancelled,
+        BackendError::Refused(_) => CloudErrorKind::NotSupported,
         BackendError::Other(_) => CloudErrorKind::Unsuccessful,
     }
 }
@@ -470,16 +487,53 @@ impl SyncFilter for AcervoFilter {
         ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
     }
 
-    fn delete(&self, request: Request, ticket: ticket::Delete, _info: info::Delete) -> CResult<()> {
-        // O próprio Acervo apaga o que sumiu da nuvem. Apagar pelo Explorer só na fase 4
-        // (escrita): por enquanto, recusado.
-        let own = request
-            .process()
-            .is_some_and(|process| process.id() == std::process::id());
-        if own {
-            ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
+    fn delete(&self, request: Request, ticket: ticket::Delete, info: info::Delete) -> CResult<()> {
+        // O próprio Acervo apaga o que sumiu da nuvem; desfazer uma exclusão sempre passa.
+        if is_own(&request) || info.is_undelete() {
+            return ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful);
+        }
+        let path = self.relative(&request.path());
+        match self
+            .backend
+            .delete_requested(&path, info.is_directory(), request.file_blob())
+        {
+            Ok(()) => ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful),
+            Err(error) => {
+                tracing::info!(caminho = %path, %error, "exclusão recusada");
+                Err(cloud_error(error))
+            }
+        }
+    }
+
+    fn rename(&self, request: Request, ticket: ticket::Rename, info: info::Rename) -> CResult<()> {
+        if is_own(&request) {
+            return ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful);
+        }
+        let from = self.relative(&request.path());
+        let target_path = info.target_path();
+        let target = if !info.source_in_scope() {
+            // Voltando para o Acervo de fora (da Lixeira, por exemplo): o item da nuvem já foi
+            // apagado ou está para ser. Recusado; restaurar é pela lixeira do OneDrive.
+            tracing::info!(destino = %target_path.display(), "item de fora recusado");
+            return Err(CloudErrorKind::NotSupported);
+        } else if info.target_in_scope() {
+            RenameTarget::Inside(self.relative(&target_path))
+        } else if is_recycle_bin(&target_path) {
+            RenameTarget::RecycleBin
         } else {
-            Err(CloudErrorKind::NotSupported)
+            RenameTarget::Outside
+        };
+        match self.backend.rename_requested(
+            &from,
+            &target,
+            info.is_directory(),
+            request.file_blob(),
+        ) {
+            Ok(()) => ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful),
+            Err(error) => {
+                tracing::info!(caminho = %from, ?target, %error, "renomear recusado");
+                Err(cloud_error(error))
+            }
         }
     }
 
@@ -488,6 +542,9 @@ impl SyncFilter for AcervoFilter {
             StateWatchEvent::Changed(paths) => {
                 for path in paths {
                     self.pins.changed(&path);
+                    if path.starts_with(&self.root) && path != self.root {
+                        self.backend.local_changed(&self.relative(&path));
+                    }
                 }
             }
             StateWatchEvent::Stopped(error) => {

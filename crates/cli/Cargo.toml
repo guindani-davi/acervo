@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 engine.workspace = true
+graph.workspace = true
 tokio.workspace = true
 clap.workspace = true
 open.workspace = true

@@ -48,6 +48,35 @@ CREATE INDEX IF NOT EXISTS items_parent ON items (account_id, parent_id);
 CREATE INDEX IF NOT EXISTS items_parent_key ON items (parent_key);
 CREATE INDEX IF NOT EXISTS items_path_key ON items (path_key);
 
+-- Renomear e apagar feitos no computador, esperando ir para a nuvem (fase 4). Ficam aqui para
+-- não se perderem se o app fechar antes.
+CREATE TABLE IF NOT EXISTS write_ops (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    target      TEXT,
+    is_folder   INTEGER NOT NULL,
+    account_id  TEXT,
+    item_id     TEXT,
+    state       TEXT NOT NULL DEFAULT 'pending',
+    created_at  INTEGER NOT NULL,
+    next_try_at INTEGER NOT NULL,
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    last_error  TEXT
+);
+
+-- Sessões de upload em andamento, para continuar o envio depois de reabrir o app.
+CREATE TABLE IF NOT EXISTS uploads (
+    path_key   TEXT PRIMARY KEY,
+    upload_url TEXT NOT NULL,
+    size       INTEGER NOT NULL,
+    modified   INTEGER,
+    account_id TEXT NOT NULL,
+    item_id    TEXT,
+    parent_id  TEXT,
+    name       TEXT
+) WITHOUT ROWID;
+
 -- Último download feito pelo app em cada arquivo, para liberar primeiro o usado há mais tempo.
 CREATE TABLE IF NOT EXISTS local_use (
     path_key  TEXT PRIMARY KEY,
@@ -114,6 +143,68 @@ pub struct AccountCounts {
     pub with_crc32: u64,
     pub with_sha1: u64,
     pub with_quick_xor: u64,
+}
+
+/// Uma operação de escrita guardada (renomear ou apagar).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteOp {
+    pub id: i64,
+    pub kind: WriteOpKind,
+    /// Caminho de antes (relativo à pasta do Acervo).
+    pub path: String,
+    /// Caminho novo, ao renomear ou mover.
+    pub target: Option<String>,
+    pub is_folder: bool,
+    /// A identidade do arquivo, quando veio do placeholder.
+    pub account_id: Option<String>,
+    pub item_id: Option<String>,
+    /// Exclusão em massa esperando confirmação.
+    pub held: bool,
+    pub created_at: i64,
+    pub next_try_at: i64,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOpKind {
+    Rename,
+    Delete,
+}
+
+impl WriteOpKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Rename => "rename",
+            Self::Delete => "delete",
+        }
+    }
+}
+
+/// Uma operação nova, ainda sem ID.
+#[derive(Debug, Clone)]
+pub struct NewWriteOp<'a> {
+    pub kind: WriteOpKind,
+    pub path: &'a str,
+    pub target: Option<&'a str>,
+    pub is_folder: bool,
+    pub account_id: Option<&'a str>,
+    pub item_id: Option<&'a str>,
+    pub at: i64,
+}
+
+/// Uma sessão de upload guardada.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedUpload {
+    pub upload_url: String,
+    pub size: u64,
+    pub modified: Option<i64>,
+    pub account_id: String,
+    /// Troca de conteúdo de um arquivo que já existe.
+    pub item_id: Option<String>,
+    /// Arquivo novo: pasta e nome.
+    pub parent_id: Option<String>,
+    pub name: Option<String>,
 }
 
 pub struct Index {
@@ -463,6 +554,252 @@ impl Index {
         })
     }
 
+    // ---- Escrita (fase 4) ----
+
+    /// A pasta-base de uma conta.
+    pub fn base_item_id(&self, account_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .sync_state(account_id)?
+            .and_then(|state| state.base_item_id))
+    }
+
+    /// ID da pasta com esse caminho nesta conta (`""` = a pasta-base).
+    pub fn folder_id(&self, account_id: &str, path: &str) -> Result<Option<String>> {
+        if path.is_empty() {
+            return self.base_item_id(account_id);
+        }
+        self.with(|conn| {
+            conn.query_row(
+                "SELECT id FROM items WHERE account_id = ?1 AND path_key = ?2 AND is_folder = 1",
+                params![account_id, key(path)],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+    }
+
+    /// Os itens com esse caminho, em todas as contas.
+    pub fn items_at(&self, path: &str) -> Result<Vec<IndexedItem>> {
+        self.with(|conn| {
+            let mut statement = conn.prepare_cached(&format!(
+                "SELECT {ITEM_COLUMNS} FROM items WHERE path_key = ?1 ORDER BY account_id"
+            ))?;
+            statement.query_map([key(path)], indexed_item)?.collect()
+        })
+    }
+
+    /// Um item pelo ID.
+    pub fn item(&self, account_id: &str, id: &str) -> Result<Option<IndexedItem>> {
+        self.with(|conn| {
+            conn.query_row(
+                &format!("SELECT {ITEM_COLUMNS} FROM items WHERE account_id = ?1 AND id = ?2"),
+                params![account_id, id],
+                indexed_item,
+            )
+            .optional()
+        })
+    }
+
+    /// Arquivos e bytes de um item e tudo dentro dele.
+    pub fn subtree_size(&self, account_id: &str, id: &str) -> Result<(u64, u64)> {
+        self.with(|conn| {
+            conn.query_row(
+                "WITH RECURSIVE subtree(id) AS (
+                   SELECT ?2
+                   UNION ALL
+                   SELECT items.id FROM items JOIN subtree ON items.parent_id = subtree.id
+                   WHERE items.account_id = ?1
+                 )
+                 SELECT COALESCE(SUM(is_folder = 0), 0), COALESCE(SUM(CASE WHEN is_folder = 0 THEN size END), 0)
+                 FROM items WHERE account_id = ?1 AND id IN (SELECT id FROM subtree)",
+                params![account_id, id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?.max(0) as u64,
+                        row.get::<_, i64>(1)?.max(0) as u64,
+                    ))
+                },
+            )
+        })
+    }
+
+    /// Grava um item que o próprio app criou ou mudou na nuvem, já com o caminho, sem esperar o
+    /// delta (que depois traz o mesmo item e não muda nada).
+    pub fn place(&self, account_id: &str, item: &DriveItem, path: &str) -> Result<()> {
+        self.apply(account_id, std::slice::from_ref(item))?;
+        self.with(|conn| {
+            conn.execute(
+                "UPDATE items SET path = ?3, path_key = ?4, parent_key = ?5
+                 WHERE account_id = ?1 AND id = ?2",
+                params![account_id, item.id, path, key(path), key(parent_of(path))],
+            )
+            .map(drop)
+        })
+    }
+
+    /// Tira do índice um item apagado pelo app (e tudo dentro dele).
+    pub fn forget_item(&self, account_id: &str, id: &str) -> Result<()> {
+        let deleted: DriveItem = serde_json::from_value(serde_json::json!({
+            "id": id, "name": "", "deleted": {}
+        }))
+        .expect("item apagado válido");
+        self.apply(account_id, &[deleted]).map(drop)
+    }
+
+    /// Recalcula os caminhos de uma conta (depois de renomear ou mover uma pasta).
+    pub fn rebuild_account_paths(&self, account_id: &str) -> Result<()> {
+        match self.base_item_id(account_id)? {
+            Some(base) => self.rebuild_paths(account_id, &base),
+            None => Ok(()),
+        }
+    }
+
+    pub fn push_op(&self, op: &NewWriteOp<'_>) -> Result<i64> {
+        self.with(|conn| {
+            conn.execute(
+                "INSERT INTO write_ops (kind, path, target, is_folder, account_id, item_id,
+                                        created_at, next_try_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                params![
+                    op.kind.as_str(),
+                    op.path,
+                    op.target,
+                    op.is_folder,
+                    op.account_id,
+                    op.item_id,
+                    op.at
+                ],
+            )?;
+            Ok(conn.last_insert_rowid())
+        })
+    }
+
+    /// Todas as operações guardadas, na ordem em que chegaram.
+    pub fn ops(&self) -> Result<Vec<WriteOp>> {
+        self.with(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT id, kind, path, target, is_folder, account_id, item_id, state, created_at,
+                        next_try_at, attempts, last_error
+                 FROM write_ops ORDER BY id",
+            )?;
+            statement
+                .query_map([], |row| {
+                    Ok(WriteOp {
+                        id: row.get(0)?,
+                        kind: if row.get::<_, String>(1)? == "rename" {
+                            WriteOpKind::Rename
+                        } else {
+                            WriteOpKind::Delete
+                        },
+                        path: row.get(2)?,
+                        target: row.get(3)?,
+                        is_folder: row.get(4)?,
+                        account_id: row.get(5)?,
+                        item_id: row.get(6)?,
+                        held: row.get::<_, String>(7)? == "held",
+                        created_at: row.get(8)?,
+                        next_try_at: row.get(9)?,
+                        attempts: row.get::<_, i64>(10)?.max(0) as u32,
+                        last_error: row.get(11)?,
+                    })
+                })?
+                .collect()
+        })
+    }
+
+    pub fn finish_op(&self, id: i64) -> Result<()> {
+        self.with(|conn| {
+            conn.execute("DELETE FROM write_ops WHERE id = ?1", [id])
+                .map(drop)
+        })
+    }
+
+    /// Marca uma falha e quando tentar de novo.
+    pub fn retry_op(&self, id: i64, error: &str, next_try_at: i64) -> Result<()> {
+        self.with(|conn| {
+            conn.execute(
+                "UPDATE write_ops SET attempts = attempts + 1, last_error = ?2, next_try_at = ?3
+                 WHERE id = ?1",
+                params![id, error, next_try_at],
+            )
+            .map(drop)
+        })
+    }
+
+    /// Segura (`true`) ou libera (`false`) exclusões em massa.
+    pub fn hold_ops(&self, ids: &[i64], held: bool) -> Result<()> {
+        self.with(|conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut update =
+                    tx.prepare_cached("UPDATE write_ops SET state = ?2 WHERE id = ?1")?;
+                for id in ids {
+                    update.execute(params![id, if held { "held" } else { "confirmed" }])?;
+                }
+            }
+            tx.commit()
+        })
+    }
+
+    /// Exclusões que a pessoa já confirmou (não passam de novo pela trava).
+    pub fn confirmed_ops(&self) -> Result<Vec<i64>> {
+        self.with(|conn| {
+            let mut statement =
+                conn.prepare("SELECT id FROM write_ops WHERE state = 'confirmed'")?;
+            statement.query_map([], |row| row.get(0))?.collect()
+        })
+    }
+
+    pub fn save_upload(&self, path: &str, upload: &SavedUpload) -> Result<()> {
+        self.with(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO uploads (path_key, upload_url, size, modified, account_id,
+                                                 item_id, parent_id, name)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    key(path),
+                    upload.upload_url,
+                    upload.size as i64,
+                    upload.modified,
+                    upload.account_id,
+                    upload.item_id,
+                    upload.parent_id,
+                    upload.name
+                ],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn saved_upload(&self, path: &str) -> Result<Option<SavedUpload>> {
+        self.with(|conn| {
+            conn.query_row(
+                "SELECT upload_url, size, modified, account_id, item_id, parent_id, name
+                 FROM uploads WHERE path_key = ?1",
+                [key(path)],
+                |row| {
+                    Ok(SavedUpload {
+                        upload_url: row.get(0)?,
+                        size: row.get::<_, i64>(1)?.max(0) as u64,
+                        modified: row.get(2)?,
+                        account_id: row.get(3)?,
+                        item_id: row.get(4)?,
+                        parent_id: row.get(5)?,
+                        name: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+        })
+    }
+
+    pub fn forget_upload(&self, path: &str) -> Result<()> {
+        self.with(|conn| {
+            conn.execute("DELETE FROM uploads WHERE path_key = ?1", [key(path)])
+                .map(drop)
+        })
+    }
+
     // ---- Uso dos arquivos no computador (limite do cache) ----
 
     /// O app baixou algo de `path` em `at` (segundos desde 1970).
@@ -771,5 +1108,76 @@ mod tests {
         assert_eq!(index.children("pasta 7").unwrap().len(), 1000);
         // Folga grande para máquinas de CI lentas e build de debug.
         assert!(elapsed.as_secs() < 60, "{elapsed:?}");
+    }
+
+    #[test]
+    fn finds_folders_per_account_and_places_new_items() {
+        let index = sample();
+        assert_eq!(index.folder_id("A", "").unwrap().as_deref(), Some("a0"));
+        assert_eq!(
+            index.folder_id("B", "JOGOS/snes").unwrap().as_deref(),
+            Some("b2")
+        );
+        assert_eq!(index.folder_id("A", "filmes/x").unwrap(), None);
+
+        index
+            .place(
+                "A",
+                &item("a9", "a2", "Zelda.srm", false),
+                "jogos/snes/Zelda.srm",
+            )
+            .unwrap();
+        let found = index.items_at("Jogos/SNES/zelda.srm").unwrap();
+        assert_eq!(names(&found), [("A", "jogos/snes/Zelda.srm")]);
+        assert_eq!(index.subtree_size("B", "b1").unwrap(), (2, 20));
+
+        index.forget_item("B", "b1").unwrap();
+        assert!(
+            index
+                .items_at("Jogos")
+                .unwrap()
+                .iter()
+                .all(|item| item.account_id == "A")
+        );
+    }
+
+    #[test]
+    fn keeps_write_ops_and_uploads() {
+        let index = Index::open_in_memory().unwrap();
+        let id = index
+            .push_op(&NewWriteOp {
+                kind: WriteOpKind::Delete,
+                path: "jogos/a.srm",
+                target: None,
+                is_folder: false,
+                account_id: Some("A"),
+                item_id: Some("a1"),
+                at: 100,
+            })
+            .unwrap();
+        index.retry_op(id, "sem conexão", 160).unwrap();
+        index.hold_ops(&[id], true).unwrap();
+        let ops = index.ops().unwrap();
+        assert_eq!(ops.len(), 1);
+        assert!(ops[0].held);
+        assert_eq!((ops[0].attempts, ops[0].next_try_at), (1, 160));
+        index.hold_ops(&[id], false).unwrap();
+        assert_eq!(index.confirmed_ops().unwrap(), [id]);
+        index.finish_op(id).unwrap();
+        assert!(index.ops().unwrap().is_empty());
+
+        let upload = SavedUpload {
+            upload_url: "https://up/1".into(),
+            size: 10,
+            modified: Some(5),
+            account_id: "A".into(),
+            item_id: None,
+            parent_id: Some("a0".into()),
+            name: Some("x.bin".into()),
+        };
+        index.save_upload("Filmes/X.bin", &upload).unwrap();
+        assert_eq!(index.saved_upload("filmes/x.bin").unwrap(), Some(upload));
+        index.forget_upload("filmes/x.bin").unwrap();
+        assert_eq!(index.saved_upload("filmes/x.bin").unwrap(), None);
     }
 }

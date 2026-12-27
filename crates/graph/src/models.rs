@@ -55,6 +55,8 @@ pub struct Quota {
 #[serde(rename_all = "camelCase")]
 pub struct DriveItem {
     pub id: String,
+    /// Itens apagados no delta podem vir sem nome.
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub size: u64,
@@ -72,6 +74,9 @@ pub struct DriveItem {
     /// Presente só no item raiz do OneDrive.
     #[serde(default)]
     pub root: Option<serde_json::Value>,
+    /// Versão do item, para gravar só se ninguém mudou antes (`If-Match`). O delta não pede.
+    #[serde(default, rename = "eTag")]
+    pub e_tag: Option<String>,
 }
 
 impl DriveItem {
@@ -138,6 +143,30 @@ pub struct DeltaPage {
     pub next_link: Option<String>,
     #[serde(rename = "@odata.deltaLink", default)]
     pub delta_link: Option<String>,
+}
+
+/// Sessão de upload em blocos (`createUploadSession`). O link já é autenticado e vale alguns
+/// dias: dá para continuar o envio depois de reabrir o app.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadSession {
+    pub upload_url: String,
+    #[serde(default)]
+    pub next_expected_ranges: Vec<String>,
+}
+
+impl UploadSession {
+    /// Onde o envio deve continuar: o começo do primeiro trecho que falta (`"1024-"`).
+    pub fn next_offset(&self) -> Option<u64> {
+        next_offset(&self.next_expected_ranges)
+    }
+}
+
+pub(crate) fn next_offset(ranges: &[String]) -> Option<u64> {
+    ranges
+        .iter()
+        .filter_map(|range| range.split('-').next()?.trim().parse().ok())
+        .min()
 }
 
 /// Página de uma coleção (`value` + `@odata.nextLink`).

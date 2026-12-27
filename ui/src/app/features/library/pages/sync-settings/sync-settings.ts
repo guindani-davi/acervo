@@ -2,6 +2,7 @@ import { Component, computed, inject, signal } from '@angular/core';
 import { rxResource } from '@angular/core/rxjs-interop';
 import type { Settings } from '../../../../core/ipc/bindings/Settings';
 import { IpcError } from '../../../../core/ipc/ipc-error';
+import { BytesPipe } from '../../../../core/formatting/bytes.pipe';
 import { SettingsTabs } from '../../../../ui/settings-tabs';
 import { ILibraryApi } from '../../data/i.library.api';
 
@@ -9,12 +10,12 @@ import { ILibraryApi } from '../../data/i.library.api';
 const INTERVALS = [1, 5, 15, 30, 60] as const;
 
 /**
- * Configurações › Sincronização: de quanto em quanto tempo o índice busca mudanças e quanto
- * espaço o cache pode ocupar no computador.
+ * Configurações › Sincronização: de quanto em quanto tempo o índice busca mudanças, quanto
+ * espaço o cache pode ocupar no computador e o que acontece com o que é gravado na pasta.
  */
 @Component({
   selector: 'app-sync-settings',
-  imports: [SettingsTabs],
+  imports: [SettingsTabs, BytesPipe],
   template: `
     <h1 class="text-2xl font-medium">Configurações</h1>
     <app-settings-tabs class="mt-4 block" />
@@ -82,6 +83,62 @@ const INTERVALS = [1, 5, 15, 30, 60] as const;
       }
     </section>
 
+    <section class="mt-10 max-w-prose" aria-labelledby="write-title">
+      <h2 id="write-title" class="text-base font-medium">Gravação</h2>
+      <p class="text-secondary-ink mt-1 text-sm">
+        O que é criado ou alterado na pasta do Acervo sobe para a nuvem. Um arquivo novo vai para a
+        conta que já tem a pasta dele; entre essas, a de mais espaço livre. Cada conta guarda 1 GB
+        de folga.
+      </p>
+
+      @if (accounts(); as accounts) {
+        <ul class="mt-4 flex flex-col gap-1 text-sm">
+          @for (account of accounts; track account.id) {
+            <li class="flex justify-between gap-4">
+              <span class="truncate" [title]="account.email">{{ account.email }}</span>
+              <span class="figure text-secondary-ink shrink-0">
+                @if (account.quota; as quota) {
+                  {{ quota.remaining | bytes }} livres
+                } @else {
+                  espaço indisponível
+                }
+              </span>
+            </li>
+          }
+        </ul>
+      } @else if (accountsLoading()) {
+        <div class="skeleton mt-4 h-16"></div>
+      }
+
+      @if (settings(); as current) {
+        <label class="mt-6 block" for="ignore-patterns">
+          <span class="text-sm">Ficam só no computador</span>
+          <span class="text-secondary-ink mt-1 block text-sm">
+            Um padrão por linha, com * e ?. Vale para o nome do arquivo ou de qualquer pasta acima
+            dele.
+          </span>
+        </label>
+        <textarea
+          id="ignore-patterns"
+          class="textarea figure mt-2 h-40 w-full"
+          spellcheck="false"
+          [value]="current.ignore.join('\\n')"
+          [disabled]="saving()"
+          (input)="ignoreDraft.set($any($event.target).value)"
+        ></textarea>
+        <div class="mt-2 flex justify-end">
+          <button
+            type="button"
+            class="btn btn-sm"
+            [disabled]="saving() || !ignoreChanged()"
+            (click)="saveIgnore()"
+          >
+            Salvar lista
+          </button>
+        </div>
+      }
+    </section>
+
     @if (error(); as error) {
       <div class="alert alert-soft alert-error mt-6 max-w-prose" role="alert">
         {{ error.message }}
@@ -103,6 +160,24 @@ export class SyncSettings {
     return this.saveError() ?? (error ? IpcError.from(error) : null);
   });
 
+  private readonly accountsResource = rxResource({ stream: () => this.api.accounts() });
+  protected readonly accounts = computed(() => this.accountsResource.value() ?? null);
+  protected readonly accountsLoading = this.accountsResource.isLoading;
+
+  /** Texto da lista de ignorados enquanto é editado (`null` = sem edição). */
+  protected readonly ignoreDraft = signal<string | null>(null);
+  protected readonly ignoreChanged = computed(() => {
+    const draft = this.ignoreDraft();
+    const current = this.settings();
+    return draft !== null && !!current && patterns(draft).join('\n') !== current.ignore.join('\n');
+  });
+
+  protected saveIgnore(): void {
+    const draft = this.ignoreDraft();
+    if (draft === null) return;
+    this.save({ ignore: patterns(draft) }, () => this.ignoreDraft.set(null));
+  }
+
   protected isPreset(minutes: number): boolean {
     return (INTERVALS as readonly number[]).includes(minutes);
   }
@@ -118,7 +193,7 @@ export class SyncSettings {
     if (value !== current.cacheLimitGb) this.save({ cacheLimitGb: value });
   }
 
-  protected save(change: Partial<Settings>): void {
+  protected save(change: Partial<Settings>, done?: () => void): void {
     const current = this.settings();
     if (!current) return;
     this.saving.set(true);
@@ -127,6 +202,7 @@ export class SyncSettings {
       next: (settings) => {
         this.settingsResource.set(settings);
         this.saving.set(false);
+        done?.();
       },
       error: (error: unknown) => {
         this.saveError.set(IpcError.from(error));
@@ -134,4 +210,12 @@ export class SyncSettings {
       },
     });
   }
+}
+
+/** Linhas do texto, sem espaços nas pontas e sem linhas vazias. */
+function patterns(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
 }

@@ -11,6 +11,6 @@ pub mod loopback;
 pub mod models;
 
 pub use auth::{AuthConfig, AuthorizationRequest, OAuthClient, TokenSet};
-pub use client::GraphClient;
+pub use client::{GraphClient, SIMPLE_UPLOAD_MAX, UploadProgress};
 pub use error::GraphError;
-pub use models::{DeltaPage, Drive, DriveItem, Hashes, Quota, User};
+pub use models::{DeltaPage, Drive, DriveItem, Hashes, Quota, UploadSession, User};

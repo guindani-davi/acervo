@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 use crate::error::{GraphError, Result};
-use crate::models::{ApiErrorBody, DeltaPage, Drive, DriveItem, Page, User};
+use crate::models::{ApiErrorBody, DeltaPage, Drive, DriveItem, Page, UploadSession, User};
 
 pub const DEFAULT_BASE_URL: &str = "https://graph.microsoft.com/v1.0/";
 
@@ -18,6 +18,13 @@ const ITEM_FIELDS: &str = "id,name,size,folder,file,lastModifiedDateTime";
 /// Campos pedidos ao delta: os da listagem mais o pai, a marca de apagado e a de raiz.
 const DELTA_FIELDS: &str =
     "id,name,size,folder,file,lastModifiedDateTime,parentReference,deleted,root";
+
+/// Campos pedidos ao ler um item antes de gravar: os do delta mais a versão (`eTag`).
+const WRITE_FIELDS: &str =
+    "id,name,size,folder,file,lastModifiedDateTime,parentReference,deleted,root,eTag";
+
+/// Maior arquivo enviado numa chamada só; acima disso, sessão de upload em blocos.
+pub const SIMPLE_UPLOAD_MAX: u64 = 4 * 1024 * 1024;
 
 /// Tentativas em respostas 429/503/504 antes de desistir.
 const MAX_ATTEMPTS: u32 = 4;
@@ -35,6 +42,9 @@ const SEGMENT: &AsciiSet = &CONTROLS
     .add(b'`')
     .add(b'{')
     .add(b'}');
+
+/// Num nome de arquivo, também as barras (não existem em nomes válidos, mas por garantia).
+const NAME: &AsciiSet = &SEGMENT.add(b'/').add(b'\\');
 
 #[derive(Debug, Clone)]
 pub struct GraphClient {
@@ -138,7 +148,8 @@ impl GraphClient {
                 .get(url.clone())
                 .header(reqwest::header::RANGE, &header)
                 .send()
-                .await?;
+                .await
+                .map_err(network)?;
             let status = response.status();
             if status == StatusCode::PARTIAL_CONTENT
                 || (status == StatusCode::OK && range.start == 0)
@@ -184,6 +195,248 @@ impl GraphClient {
         }
     }
 
+    // ---- Escrita ----
+
+    /// Um item pelo ID, com a versão (`eTag`).
+    pub async fn item(&self, token: &str, item_id: &str) -> Result<DriveItem> {
+        let mut url = self.url(&item_resource(item_id, ""));
+        url.query_pairs_mut().append_pair("$select", WRITE_FIELDS);
+        self.get_json(token, url).await
+    }
+
+    /// Um filho de uma pasta pelo nome.
+    pub async fn child(&self, token: &str, parent_id: &str, name: &str) -> Result<DriveItem> {
+        let mut url = self.url(&child_resource(parent_id, name, ""));
+        url.query_pairs_mut().append_pair("$select", WRITE_FIELDS);
+        self.get_json(token, url).await
+    }
+
+    /// Cria uma pasta. Se já existir uma com esse nome, devolve a que existe.
+    pub async fn create_folder(
+        &self,
+        token: &str,
+        parent_id: &str,
+        name: &str,
+    ) -> Result<DriveItem> {
+        let url = self.url(&item_resource(parent_id, "/children"));
+        let body = serde_json::json!({
+            "name": name,
+            "folder": {},
+            "@microsoft.graph.conflictBehavior": "fail",
+        });
+        let result = self
+            .send_json(|| self.http.post(url.clone()).bearer_auth(token).json(&body))
+            .await;
+        match result {
+            Err(GraphError::Conflict(_)) => {
+                let existing = self.child(token, parent_id, name).await?;
+                if existing.is_folder() {
+                    Ok(existing)
+                } else {
+                    Err(GraphError::Conflict(format!(
+                        "já existe um arquivo chamado {name}"
+                    )))
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Envia um arquivo novo pequeno (até [`SIMPLE_UPLOAD_MAX`]). Nunca sobrescreve: se já existir
+    /// um item com esse nome, devolve [`GraphError::Conflict`].
+    pub async fn upload_new(
+        &self,
+        token: &str,
+        parent_id: &str,
+        name: &str,
+        content: Vec<u8>,
+    ) -> Result<DriveItem> {
+        let mut url = self.url(&child_resource(parent_id, name, "/content"));
+        url.query_pairs_mut()
+            .append_pair("@microsoft.graph.conflictBehavior", "fail");
+        self.send_json(|| {
+            self.http
+                .put(url.clone())
+                .bearer_auth(token)
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .body(content.clone())
+        })
+        .await
+    }
+
+    /// Troca o conteúdo de um arquivo pequeno. Com `if_match`, só grava se o item ainda estiver
+    /// nessa versão (senão, [`GraphError::Conflict`]).
+    pub async fn upload_replace(
+        &self,
+        token: &str,
+        item_id: &str,
+        content: Vec<u8>,
+        if_match: Option<&str>,
+    ) -> Result<DriveItem> {
+        let url = self.url(&item_resource(item_id, "/content"));
+        self.send_json(|| {
+            let request = self
+                .http
+                .put(url.clone())
+                .bearer_auth(token)
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .body(content.clone());
+            match if_match {
+                Some(tag) => request.header(reqwest::header::IF_MATCH, tag),
+                None => request,
+            }
+        })
+        .await
+    }
+
+    /// Abre uma sessão de upload para um arquivo novo (nunca sobrescreve).
+    pub async fn upload_session_new(
+        &self,
+        token: &str,
+        parent_id: &str,
+        name: &str,
+    ) -> Result<UploadSession> {
+        let url = self.url(&child_resource(parent_id, name, "/createUploadSession"));
+        let body = serde_json::json!({
+            "item": { "@microsoft.graph.conflictBehavior": "fail", "name": name }
+        });
+        self.send_json(|| self.http.post(url.clone()).bearer_auth(token).json(&body))
+            .await
+    }
+
+    /// Abre uma sessão de upload que troca o conteúdo de um arquivo existente.
+    pub async fn upload_session_replace(
+        &self,
+        token: &str,
+        item_id: &str,
+        if_match: Option<&str>,
+    ) -> Result<UploadSession> {
+        let url = self.url(&item_resource(item_id, "/createUploadSession"));
+        let body = serde_json::json!({
+            "item": { "@microsoft.graph.conflictBehavior": "replace" }
+        });
+        self.send_json(|| {
+            let request = self.http.post(url.clone()).bearer_auth(token).json(&body);
+            match if_match {
+                Some(tag) => request.header(reqwest::header::IF_MATCH, tag),
+                None => request,
+            }
+        })
+        .await
+    }
+
+    /// Envia um bloco de uma sessão. `offset` + tamanho do bloco ≤ `total`; blocos que não são o
+    /// último precisam ter tamanho múltiplo de 320 KiB.
+    pub async fn upload_chunk(
+        &self,
+        upload_url: &str,
+        offset: u64,
+        total: u64,
+        chunk: Vec<u8>,
+    ) -> Result<UploadProgress> {
+        let url = Url::parse(upload_url).map_err(|error| GraphError::Api {
+            status: 0,
+            code: "badUploadUrl".into(),
+            message: error.to_string(),
+        })?;
+        let end = offset + chunk.len() as u64;
+        let range = format!("bytes {offset}-{}/{total}", end.saturating_sub(1));
+        // Link pré-autenticado: sem o token.
+        let response = self
+            .send(|| {
+                self.http
+                    .put(url.clone())
+                    .header(reqwest::header::CONTENT_RANGE, &range)
+                    .body(chunk.clone())
+            })
+            .await
+            .map_err(|error| match error {
+                GraphError::NotFound(_) => GraphError::UploadExpired,
+                other => other,
+            })?;
+        if response.status() == StatusCode::ACCEPTED {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Next {
+                #[serde(default)]
+                next_expected_ranges: Vec<String>,
+            }
+            let next: Next = response.json().await.map_err(network)?;
+            return Ok(UploadProgress::Next(
+                crate::models::next_offset(&next.next_expected_ranges).unwrap_or(end),
+            ));
+        }
+        Ok(UploadProgress::Done(Box::new(
+            response.json().await.map_err(network)?,
+        )))
+    }
+
+    /// Onde uma sessão de upload parou (para continuar depois de reabrir o app).
+    pub async fn upload_status(&self, upload_url: &str) -> Result<UploadSession> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Status {
+            #[serde(default)]
+            next_expected_ranges: Vec<String>,
+        }
+        let url = Url::parse(upload_url).map_err(|_| GraphError::UploadExpired)?;
+        let response =
+            self.send(|| self.http.get(url.clone()))
+                .await
+                .map_err(|error| match error {
+                    GraphError::NotFound(_) => GraphError::UploadExpired,
+                    other => other,
+                })?;
+        let status: Status = response.json().await.map_err(network)?;
+        Ok(UploadSession {
+            upload_url: upload_url.to_owned(),
+            next_expected_ranges: status.next_expected_ranges,
+        })
+    }
+
+    /// Descarta uma sessão de upload. Falha é ignorada (a sessão vence sozinha).
+    pub async fn cancel_upload(&self, upload_url: &str) {
+        if let Ok(url) = Url::parse(upload_url) {
+            let _ = self.http.delete(url).send().await;
+        }
+    }
+
+    /// Renomeia e/ou move um item (dentro da mesma conta).
+    pub async fn move_item(
+        &self,
+        token: &str,
+        item_id: &str,
+        new_name: Option<&str>,
+        new_parent_id: Option<&str>,
+    ) -> Result<DriveItem> {
+        let url = self.url(&item_resource(item_id, ""));
+        let mut body = serde_json::Map::new();
+        if let Some(name) = new_name {
+            body.insert("name".into(), name.into());
+        }
+        if let Some(parent) = new_parent_id {
+            body.insert(
+                "parentReference".into(),
+                serde_json::json!({ "id": parent }),
+            );
+        }
+        let body = serde_json::Value::Object(body);
+        self.send_json(|| self.http.patch(url.clone()).bearer_auth(token).json(&body))
+            .await
+    }
+
+    /// Apaga um item (vai para a lixeira do OneDrive). Item que já não existe conta como apagado.
+    pub async fn delete_item(&self, token: &str, item_id: &str) -> Result<()> {
+        let url = self.url(&item_resource(item_id, ""));
+        match self
+            .send(|| self.http.delete(url.clone()).bearer_auth(token))
+            .await
+        {
+            Ok(_) | Err(GraphError::NotFound(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     fn url(&self, resource: &str) -> Url {
         self.base_url
             .join(resource)
@@ -191,13 +444,22 @@ impl GraphClient {
     }
 
     async fn get_json<T: DeserializeOwned>(&self, token: &str, url: Url) -> Result<T> {
-        let response = self.send_with_retry(token, url).await?;
-        Ok(response.json().await?)
+        self.send_json(|| self.http.get(url.clone()).bearer_auth(token))
+            .await
     }
 
-    async fn send_with_retry(&self, token: &str, url: Url) -> Result<Response> {
+    async fn send_json<T: DeserializeOwned>(
+        &self,
+        build: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<T> {
+        let response = self.send(build).await?;
+        response.json().await.map_err(network)
+    }
+
+    /// Manda o pedido montado por `build`, repetindo em 429/503/504.
+    async fn send(&self, build: impl Fn() -> reqwest::RequestBuilder) -> Result<Response> {
         for attempt in 1..=MAX_ATTEMPTS {
-            let response = self.http.get(url.clone()).bearer_auth(token).send().await?;
+            let response = build().send().await.map_err(network)?;
             let status = response.status();
             if status.is_success() {
                 return Ok(response);
@@ -217,6 +479,32 @@ impl GraphClient {
     }
 }
 
+/// Resposta de um bloco de upload.
+#[derive(Debug)]
+pub enum UploadProgress {
+    /// Falta mais: o próximo bloco começa em `offset`.
+    Next(u64),
+    /// O arquivo chegou inteiro.
+    Done(Box<DriveItem>),
+}
+
+/// `me/drive/items/{id}{suffix}`.
+fn item_resource(item_id: &str, suffix: &str) -> String {
+    format!(
+        "me/drive/items/{}{suffix}",
+        utf8_percent_encode(item_id, SEGMENT)
+    )
+}
+
+/// `me/drive/items/{parent}:/{name}:{suffix}`.
+fn child_resource(parent_id: &str, name: &str, suffix: &str) -> String {
+    format!(
+        "me/drive/items/{}:/{}:{suffix}",
+        utf8_percent_encode(parent_id, SEGMENT),
+        utf8_percent_encode(name, NAME)
+    )
+}
+
 /// `me/drive/root/children` ou `me/drive/root:/A/B:/children`.
 fn children_resource(path: &str) -> String {
     path_resource(path, "/children")
@@ -234,6 +522,12 @@ fn path_resource(path: &str, suffix: &str) -> String {
     } else {
         format!("me/drive/root:/{}:{suffix}", segments.join("/"))
     }
+}
+
+/// Erro de rede sem a URL: links de download e de upload são pré-autenticados e não podem ir
+/// para o log.
+fn network(error: reqwest::Error) -> GraphError {
+    GraphError::Network(error.without_url())
 }
 
 fn is_retryable(status: StatusCode) -> bool {
@@ -271,6 +565,12 @@ async fn api_error(status: StatusCode, response: Response) -> GraphError {
         .unwrap_or_else(|| (String::new(), body));
     if status == StatusCode::NOT_FOUND {
         return GraphError::NotFound(message);
+    }
+    if matches!(status.as_u16(), 409 | 412) {
+        return GraphError::Conflict(message);
+    }
+    if status.as_u16() == 507 || code == "quotaLimitReached" {
+        return GraphError::InsufficientStorage;
     }
     GraphError::Api {
         status: status.as_u16(),
@@ -473,6 +773,17 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn deleted_items_without_name_decode() {
+        let page: DeltaPage = serde_json::from_value(serde_json::json!({
+            "value": [{ "id": "x1", "deleted": { "state": "deleted" },
+                        "parentReference": { "id": "p" } }]
+        }))
+        .unwrap();
+        assert!(page.value[0].is_deleted());
+        assert_eq!(page.value[0].name, "");
+    }
+
     #[tokio::test]
     async fn expired_delta_link_requires_resync() {
         let server = MockServer::start().await;
@@ -532,5 +843,171 @@ mod tests {
         let me = client_for(&server).me("tk").await.unwrap();
 
         assert_eq!(me.id, "u1");
+    }
+
+    #[tokio::test]
+    async fn uploads_a_new_small_file_without_overwriting() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/v1.0/me/drive/items/p1:/a%20b.srm:/content"))
+            .and(query_param("@microsoft.graph.conflictBehavior", "fail"))
+            .and(header("authorization", "Bearer tk"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "n1", "name": "a b.srm", "size": 3, "file": {},
+                "parentReference": { "id": "p1" }, "eTag": "e1"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/v1.0/me/drive/items/p1:/existe.srm:/content"))
+            .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                "error": { "code": "nameAlreadyExists", "message": "Name already exists" }
+            })))
+            .mount(&server)
+            .await;
+        let client = client_for(&server);
+
+        let item = client
+            .upload_new("tk", "p1", "a b.srm", b"abc".to_vec())
+            .await
+            .unwrap();
+        let error = client
+            .upload_new("tk", "p1", "existe.srm", b"abc".to_vec())
+            .await
+            .unwrap_err();
+
+        assert_eq!(item.id, "n1");
+        assert_eq!(item.e_tag.as_deref(), Some("e1"));
+        assert!(matches!(error, GraphError::Conflict(_)));
+    }
+
+    #[tokio::test]
+    async fn replacing_content_sends_if_match_and_reports_conflict() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/v1.0/me/drive/items/f1/content"))
+            .and(header("if-match", "velho"))
+            .respond_with(ResponseTemplate::new(412).set_body_json(serde_json::json!({
+                "error": { "code": "resourceModified", "message": "ETag mismatch" }
+            })))
+            .mount(&server)
+            .await;
+
+        let error = client_for(&server)
+            .upload_replace("tk", "f1", b"x".to_vec(), Some("velho"))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, GraphError::Conflict(_)));
+    }
+
+    #[tokio::test]
+    async fn creating_an_existing_folder_returns_the_existing_one() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1.0/me/drive/items/p1/children"))
+            .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                "error": { "code": "nameAlreadyExists", "message": "exists" }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/me/drive/items/p1:/saves:"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "d9", "name": "saves", "folder": { "childCount": 0 }
+            })))
+            .mount(&server)
+            .await;
+
+        let folder = client_for(&server)
+            .create_folder("tk", "p1", "saves")
+            .await
+            .unwrap();
+
+        assert_eq!(folder.id, "d9");
+    }
+
+    #[tokio::test]
+    async fn uploads_in_chunks_through_a_session() {
+        let server = MockServer::start().await;
+        let upload_url = format!("{}/up/s1", server.uri());
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1.0/me/drive/items/p1:/grande.bin:/createUploadSession",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uploadUrl": upload_url, "nextExpectedRanges": ["0-"]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/up/s1"))
+            .and(header("content-range", "bytes 0-3/6"))
+            .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
+                "nextExpectedRanges": ["4-5"]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/up/s1"))
+            .and(header("content-range", "bytes 4-5/6"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "g1", "name": "grande.bin", "size": 6, "file": {}
+            })))
+            .mount(&server)
+            .await;
+        let client = client_for(&server);
+
+        let session = client
+            .upload_session_new("tk", "p1", "grande.bin")
+            .await
+            .unwrap();
+        let first = client
+            .upload_chunk(&session.upload_url, 0, 6, b"0123".to_vec())
+            .await
+            .unwrap();
+        let last = client
+            .upload_chunk(&session.upload_url, 4, 6, b"45".to_vec())
+            .await
+            .unwrap();
+
+        assert_eq!(session.next_offset(), Some(0));
+        assert!(matches!(first, UploadProgress::Next(4)));
+        assert!(matches!(last, UploadProgress::Done(item) if item.id == "g1"));
+    }
+
+    #[tokio::test]
+    async fn moves_and_deletes_items() {
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path("/v1.0/me/drive/items/f1"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "name": "novo.srm", "parentReference": { "id": "p2" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "f1", "name": "novo.srm", "parentReference": { "id": "p2" }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1.0/me/drive/items/f1"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1.0/me/drive/items/sumiu"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let client = client_for(&server);
+
+        let moved = client
+            .move_item("tk", "f1", Some("novo.srm"), Some("p2"))
+            .await
+            .unwrap();
+        client.delete_item("tk", "f1").await.unwrap();
+        client.delete_item("tk", "sumiu").await.unwrap();
+
+        assert_eq!(moved.parent_id(), Some("p2"));
     }
 }

@@ -7,7 +7,9 @@ import type { MountStatus } from '../../../../core/ipc/bindings/MountStatus';
 import type { LibraryOverview } from '../../../../core/ipc/bindings/LibraryOverview';
 import type { SearchResults } from '../../../../core/ipc/bindings/SearchResults';
 import type { Settings } from '../../../../core/ipc/bindings/Settings';
+import type { AccountSummary } from '../../../../core/ipc/bindings/AccountSummary';
 import type { SyncStatus } from '../../../../core/ipc/bindings/SyncStatus';
+import type { WriteStatus } from '../../../../core/ipc/bindings/WriteStatus';
 import { command } from '../../../../core/ipc/command';
 import {
   ACTIVITY_CHANGED_EVENT,
@@ -16,6 +18,7 @@ import {
   LIBRARY_CHANGED_EVENT,
   MOUNT_STATUS_EVENT,
   SYNC_STATUS_EVENT,
+  WRITE_STATUS_EVENT,
 } from '../../../../core/ipc/events';
 import { ILibraryApi } from '../i.library.api';
 
@@ -103,5 +106,25 @@ export class LibraryTauriApi extends ILibraryApi {
 
   public override reveal(path: string, isFolder: boolean): Observable<void> {
     return command('reveal_path', { path, isFolder });
+  }
+
+  public override accounts(): Observable<AccountSummary[]> {
+    return command('list_accounts');
+  }
+
+  public override writeStatus(): Observable<WriteStatus> {
+    return command('write_status');
+  }
+
+  public override writeChanges(): Observable<WriteStatus> {
+    return event(WRITE_STATUS_EVENT);
+  }
+
+  public override confirmDeletes(): Observable<WriteStatus> {
+    return command('confirm_deletes');
+  }
+
+  public override restoreDeletes(): Observable<WriteStatus> {
+    return command('restore_deletes');
   }
 }

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::SystemTime;
 
-use cloud_filter::placeholder::{PinOptions, PinState, Placeholder, UpdateOptions};
+use cloud_filter::placeholder::{ConvertOptions, PinOptions, PinState, Placeholder, UpdateOptions};
 use cloud_filter::placeholder_create_info::{BatchCreate, PlaceholderCreateInfo};
 
 use crate::windows::{metadata, placeholder, windows_error};
@@ -162,6 +162,114 @@ pub(crate) fn remove(path: &Path) -> Result<(), MountError> {
         std::fs::remove_file(path)
     }
     .map_err(io_error)
+}
+
+/// O estado de um item no disco; `None` se não existe.
+pub(crate) fn inspect(path: &Path) -> Result<Option<LocalItem>, MountError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error(error)),
+    };
+    let placeholder = match state(path) {
+        Ok(state) => state,
+        Err(MountError::InUse) => return Err(MountError::InUse),
+        Err(error) => {
+            tracing::debug!(caminho = %path.display(), %error, "não leu o estado do placeholder");
+            None
+        }
+    };
+    Ok(Some(LocalItem {
+        name: path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        is_folder: meta.is_dir(),
+        size: if meta.is_dir() { 0 } else { meta.len() },
+        modified_unix: unix(meta.modified()),
+        accessed_unix: unix(meta.accessed()),
+        placeholder,
+    }))
+}
+
+const GENERIC_READ: u32 = 0x8000_0000;
+const FILE_WRITE_DATA: u32 = 0x2;
+const SHARE_READ: u32 = 0x1;
+
+/// Abre para ler, deixando outros programas só lerem: se alguém estiver gravando, o Windows
+/// recusa (em uso), e ninguém grava enquanto o arquivo estiver aberto aqui.
+pub(crate) fn open_stable(path: &Path) -> Result<std::fs::File, MountError> {
+    std::fs::OpenOptions::new()
+        .access_mode(GENERIC_READ)
+        .share_mode(SHARE_READ)
+        .open(path)
+        .map_err(io_error)
+}
+
+/// Abre um item para mudar o estado de placeholder (arquivo ou pasta).
+fn open_for_update(path: &Path) -> Result<Placeholder, MountError> {
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_WRITE_DATA)
+        .share_mode(SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .map_err(io_error)?;
+    Ok(Placeholder::from(file))
+}
+
+pub(crate) fn convert(path: &Path, entry: &Entry) -> Result<(), MountError> {
+    if state(path)?.is_some() {
+        // Já é placeholder (outra passada converteu): só atualiza.
+        return mark_synced(path, entry);
+    }
+    let mut handle = open_for_update(path)?;
+    handle
+        .convert_to_placeholder(
+            ConvertOptions::default()
+                .blob(entry.blob.clone())
+                .mark_in_sync(),
+            None,
+        )
+        .map_err(win_error)?;
+    if entry.is_folder {
+        return Ok(());
+    }
+    // A data da nuvem, para o delta não achar que o arquivo mudou.
+    handle
+        .update(
+            UpdateOptions::default()
+                .metadata(metadata(entry))
+                .mark_in_sync(),
+            None,
+        )
+        .map(drop)
+        .map_err(win_error)
+}
+
+/// Vira placeholder ligado ao item, mas continua "alterado no computador" (o conteúdo mudou
+/// durante o envio e precisa subir de novo).
+pub(crate) fn adopt(path: &Path, blob: &[u8]) -> Result<(), MountError> {
+    if state(path)?.is_some() {
+        return Ok(());
+    }
+    open_for_update(path)?
+        .convert_to_placeholder(ConvertOptions::default().blob(blob.to_vec()), None)
+        .map(drop)
+        .map_err(win_error)
+}
+
+pub(crate) fn mark_synced(path: &Path, entry: &Entry) -> Result<(), MountError> {
+    let mut handle = open_for_update(path)?;
+    handle
+        .update(
+            UpdateOptions::default()
+                .metadata(metadata(entry))
+                .blob(&entry.blob)
+                .mark_in_sync(),
+            None,
+        )
+        .map(drop)
+        .map_err(win_error)
 }
 
 /// Abre com exclusividade (exigido para liberar a cópia local).

@@ -3,6 +3,7 @@ import { rxResource, takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import type { CacheStatus } from '../../../core/ipc/bindings/CacheStatus';
 import type { MountStatus } from '../../../core/ipc/bindings/MountStatus';
 import type { SyncStatus } from '../../../core/ipc/bindings/SyncStatus';
+import type { WriteStatus } from '../../../core/ipc/bindings/WriteStatus';
 import { IpcError } from '../../../core/ipc/ipc-error';
 import { ILibraryApi } from '../data/i.library.api';
 
@@ -47,6 +48,16 @@ export class SyncStore {
   public readonly localVersion = signal(0);
   public readonly freeingCache = signal(false);
 
+  private readonly writeOverride = signal<WriteStatus | null>(null);
+  private readonly writeResource = rxResource({ stream: () => this.api.writeStatus() });
+
+  /** A fila da escrita: o último evento, senão a consultada. */
+  public readonly write = computed<WriteStatus | null>(
+    () => this.writeOverride() ?? this.writeResource.value() ?? null,
+  );
+  /** Respondendo às exclusões em massa (os botões ficam desligados). */
+  public readonly answeringDeletes = signal(false);
+
   /** A pasta do Acervo no Explorer: o último evento, senão a consultada. */
   public readonly mount = computed<MountStatus | null>(
     () => this.mountOverride() ?? this.mountResource.value() ?? null,
@@ -89,6 +100,10 @@ export class SyncStore {
       .pipe(takeUntilDestroyed(destroyRef))
       .subscribe(() => this.bump());
     this.api
+      .writeChanges()
+      .pipe(takeUntilDestroyed(destroyRef))
+      .subscribe((status) => this.writeOverride.set(status));
+    this.api
       .cacheChanges()
       .pipe(takeUntilDestroyed(destroyRef))
       .subscribe((status) => {
@@ -118,6 +133,19 @@ export class SyncStore {
         this.freeingCache.set(false);
       },
       error: () => this.freeingCache.set(false),
+    });
+  }
+
+  /** "Apagar na nuvem" (`true`) ou "Restaurar" (`false`) as exclusões em massa. */
+  public answerDeletes(confirm: boolean): void {
+    this.answeringDeletes.set(true);
+    const request = confirm ? this.api.confirmDeletes() : this.api.restoreDeletes();
+    request.subscribe({
+      next: (status) => {
+        this.writeOverride.set(status);
+        this.answeringDeletes.set(false);
+      },
+      error: () => this.answeringDeletes.set(false),
     });
   }
 

@@ -41,6 +41,57 @@
   }
 }
 
+@if (sync.write(); as write) {
+  @if (write.held.length > 0) {
+    <section class="alert alert-soft alert-warning mt-8" aria-labelledby="held-title">
+      <div class="w-full">
+        <div class="flex flex-wrap items-start justify-between gap-4">
+          <div class="min-w-0">
+            <h2 id="held-title" class="font-medium">Exclusões aguardando confirmação</h2>
+            <p class="mt-1 text-sm">
+              Muita coisa foi apagada de uma vez na pasta do Acervo:
+              {{ heldFiles(write.held) | number }}
+              {{ heldFiles(write.held) === 1 ? 'arquivo' : 'arquivos' }},
+              {{ heldBytes(write.held) | bytes }}. Nada saiu da nuvem ainda.
+            </p>
+          </div>
+          <div class="flex shrink-0 gap-2">
+            <button
+              type="button"
+              class="btn btn-sm"
+              [disabled]="sync.answeringDeletes()"
+              (click)="sync.answerDeletes(false)"
+            >
+              Restaurar
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-warning"
+              [disabled]="sync.answeringDeletes()"
+              (click)="confirmDeletes(heldFiles(write.held))"
+            >
+              Apagar na nuvem
+            </button>
+          </div>
+        </div>
+        <ul class="mt-3 flex flex-col gap-1 text-sm">
+          @for (item of write.held.slice(0, 8); track item.id) {
+            <li class="flex justify-between gap-4">
+              <span class="figure truncate" [title]="item.path"
+                >{{ item.path }}{{ item.isFolder ? '/' : '' }}</span
+              >
+              <span class="figure shrink-0">{{ item.bytes | bytes }}</span>
+            </li>
+          }
+          @if (write.held.length > 8) {
+            <li>e mais {{ write.held.length - 8 }}</li>
+          }
+        </ul>
+      </div>
+    </section>
+  }
+}
+
 @if (sync.overviewError(); as error) {
   <div class="alert alert-soft alert-error mt-8" role="alert">{{ error.message }}</div>
 }

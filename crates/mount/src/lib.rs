@@ -60,6 +60,9 @@ pub enum BackendError {
     NeedsLogin,
     #[error("leitura cancelada")]
     Cancelled,
+    /// O Acervo não aceita a operação (o Explorer mostra um erro).
+    #[error("{0}")]
+    Refused(String),
     #[error("{0}")]
     Other(String),
 }
@@ -98,6 +101,17 @@ pub enum Pin {
     Unpinned,
 }
 
+/// Para onde um programa está levando um placeholder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameTarget {
+    /// Outro lugar dentro da pasta do Acervo (caminho relativo, com `/`).
+    Inside(String),
+    /// A Lixeira do Windows: é assim que o Explorer apaga.
+    RecycleBin,
+    /// Fora da pasta do Acervo.
+    Outside,
+}
+
 /// De onde vêm as pastas e os arquivos. As chamadas são bloqueantes: o Windows as faz em
 /// threads próprias.
 pub trait Backend: Send + Sync + 'static {
@@ -110,6 +124,35 @@ pub trait Backend: Send + Sync + 'static {
         request: &ReadRequest,
         write: &mut dyn FnMut(&[u8]) -> Result<(), BackendError>,
     ) -> Result<(), BackendError>;
+
+    /// Algo mudou no disco (criado, gravado, renomeado ou atributos). Chamado na thread que
+    /// observa a pasta: só deve anotar e voltar.
+    fn local_changed(&self, _path: &str) {}
+
+    /// Um programa quer apagar um placeholder. `Ok` deixa o Windows apagar.
+    fn delete_requested(
+        &self,
+        _path: &str,
+        _is_folder: bool,
+        _blob: &[u8],
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Refused(
+            "a pasta do Acervo é só leitura".into(),
+        ))
+    }
+
+    /// Um programa quer renomear ou mover um placeholder. `Ok` deixa o Windows fazer.
+    fn rename_requested(
+        &self,
+        _from: &str,
+        _to: &RenameTarget,
+        _is_folder: bool,
+        _blob: &[u8],
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Refused(
+            "a pasta do Acervo é só leitura".into(),
+        ))
+    }
 }
 
 /// Como registrar a pasta.
@@ -232,6 +275,100 @@ impl MountHandle {
         self._connection.pins.free(self.path(path));
         #[cfg(not(windows))]
         let _ = path;
+    }
+
+    /// O estado de um item no disco; `None` se não existe.
+    pub fn inspect(&self, path: &str) -> Result<Option<LocalItem>, MountError> {
+        #[cfg(windows)]
+        {
+            local::inspect(&self.path(path))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            Err(MountError::Unsupported)
+        }
+    }
+
+    /// Abre um arquivo para enviar à nuvem, sem deixar outro programa gravar enquanto isso.
+    /// Se algum programa estiver gravando, devolve [`MountError::InUse`].
+    pub fn open_stable(&self, path: &str) -> Result<std::fs::File, MountError> {
+        #[cfg(windows)]
+        {
+            local::open_stable(&self.path(path))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            Err(MountError::Unsupported)
+        }
+    }
+
+    /// Um arquivo ou pasta comum acabou de ir para a nuvem: vira placeholder ligado ao item,
+    /// sincronizado e com o conteúdo ainda no disco. `entry.modified_unix` vira a data do
+    /// arquivo (a da nuvem), para o delta não achar que mudou.
+    pub fn convert(&self, path: &str, entry: &Entry) -> Result<(), MountError> {
+        #[cfg(windows)]
+        {
+            local::convert(&self.path(path), entry)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (path, entry);
+            Err(MountError::Unsupported)
+        }
+    }
+
+    /// Um arquivo comum foi enviado, mas mudou durante o envio: vira placeholder ligado ao item e
+    /// fica "alterado no computador", para subir de novo.
+    pub fn adopt(&self, path: &str, blob: &[u8]) -> Result<(), MountError> {
+        #[cfg(windows)]
+        {
+            local::adopt(&self.path(path), blob)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (path, blob);
+            Err(MountError::Unsupported)
+        }
+    }
+
+    /// Um placeholder acabou de ser enviado ou renomeado na nuvem: grava a identidade e a data
+    /// novas e marca como sincronizado, sem liberar o conteúdo.
+    pub fn mark_synced(&self, path: &str, entry: &Entry) -> Result<(), MountError> {
+        #[cfg(windows)]
+        {
+            local::mark_synced(&self.path(path), entry)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (path, entry);
+            Err(MountError::Unsupported)
+        }
+    }
+
+    /// Renomeia no disco pelo próprio app (o Windows não pede aprovação ao provedor).
+    pub fn rename_local(&self, from: &str, to: &str) -> Result<(), MountError> {
+        #[cfg(windows)]
+        {
+            std::fs::rename(self.path(from), self.path(to))
+                .map_err(|error| MountError::Windows(error.to_string()))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (from, to);
+            Err(MountError::Unsupported)
+        }
+    }
+
+    /// Faz o Windows pedir de novo o conteúdo de uma pasta (para um item restaurado aparecer).
+    pub fn refresh_dir(&self, dir: &str) {
+        #[cfg(windows)]
+        if let Err(error) = windows::enable_population(&self.path(dir)) {
+            tracing::debug!(pasta = dir, %error, "não reativou a pasta");
+        }
+        #[cfg(not(windows))]
+        let _ = dir;
     }
 
     #[cfg(windows)]

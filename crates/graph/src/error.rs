@@ -30,6 +30,18 @@ pub enum GraphError {
     #[error("o OneDrive está limitando as chamadas; tente de novo em instantes")]
     Throttled,
 
+    /// Já existe um item com esse nome, ou o item mudou desde a última leitura (409/412).
+    #[error("conflito no OneDrive: {0}")]
+    Conflict(String),
+
+    /// A sessão de upload venceu ou foi descartada: é preciso começar o envio de novo.
+    #[error("a sessão de upload venceu")]
+    UploadExpired,
+
+    /// A conta não tem espaço para o envio (507).
+    #[error("a conta do OneDrive está sem espaço")]
+    InsufficientStorage,
+
     #[error("erro do Graph ({status}): {code}: {message}")]
     Api {
         status: u16,

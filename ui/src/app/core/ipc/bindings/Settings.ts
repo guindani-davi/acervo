@@ -7,4 +7,8 @@ export type Settings = { syncIntervalMinutes: number,
 /**
  * Limite do cache local, em GB.
  */
-cacheLimitGb: number, };
+cacheLimitGb: number, 
+/**
+ * Padrões de arquivos que ficam só no computador (um por item, com `*` e `?`).
+ */
+ignore: Array<string>, };

@@ -72,6 +72,40 @@ describe('Home', () => {
     expect(api.cacheValue().pinned).toBeGreaterThan(0);
   });
 
+  it('segura a exclusão em massa até a pessoa responder', async () => {
+    const api = new LibraryFakeApi();
+    const { element } = await render(api);
+    const text = element.textContent!.replace(/\s+/g, ' ');
+
+    expect(text).toContain('Exclusões aguardando confirmação');
+    expect(text).toContain('2 arquivos, 11,1 GB');
+    expect(text).toContain('filmes/');
+
+    const remove = [...element.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Apagar na nuvem'),
+    )!;
+    remove.click();
+    const confirm = TestBed.inject(ConfirmService);
+    expect(confirm.request()?.message).toContain('Apagar 2 arquivos na nuvem?');
+    confirm.answer(true);
+    await Promise.resolve();
+
+    expect(api.write.held).toEqual([]);
+  });
+
+  it('restaura as exclusões em massa', async () => {
+    const api = new LibraryFakeApi();
+    const { element } = await render(api);
+
+    const restore = [...element.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Restaurar'),
+    )!;
+    restore.click();
+
+    expect(api.write.held).toEqual([]);
+    expect(api.write.pending).toBe(2);
+  });
+
   it('explica quando a pasta não conectou', async () => {
     const api = new LibraryFakeApi();
     api.mount = { kind: 'error', path: 'C:\\Users\\davi\\Acervo', message: 'a pasta já existe' };

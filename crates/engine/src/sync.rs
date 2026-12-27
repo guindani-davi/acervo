@@ -27,6 +27,8 @@ pub trait SyncObserver: Send + Sync {
     fn mount_changed(&self, _status: &crate::dto::MountStatus) {}
     /// O uso do cache local mudou (download, limite, fixar/liberar).
     fn cache_changed(&self, _status: &crate::dto::CacheStatus) {}
+    /// A fila da escrita andou (envio, exclusão esperando confirmação, problema).
+    fn write_changed(&self, _status: &crate::dto::WriteStatus) {}
 }
 
 /// Observador que não faz nada (CLI e testes).

@@ -20,28 +20,62 @@ use crate::index::{Index, key};
 /// Quanto tempo um link de download é reaproveitado (a Microsoft dá cerca de uma hora).
 const LINK_TTL: Duration = Duration::from_secs(30 * 60);
 
-/// Prefixo da identidade de arquivo guardada no placeholder (versão do formato).
-const FILE_BLOB: &[u8] = b"acervo-f1:";
+/// Prefixos da identidade de arquivo guardada no placeholder. A `f2` também guarda a versão da
+/// nuvem (data de alteração) em que o placeholder foi criado, para a escrita perceber quando o
+/// arquivo mudou nos dois lados. Placeholders antigos (`f1`) continuam valendo.
+const FILE_BLOB_V1: &[u8] = b"acervo-f1:";
+const FILE_BLOB: &[u8] = b"acervo-f2:";
 
 /// Identificador das pastas no Windows. Elas não baixam nada, mas o Windows recusa ("operação de
 /// nuvem inválida") pastas criadas sem identificador.
 pub const FOLDER_BLOB: &[u8] = b"acervo-d1";
 
-/// Identidade de um arquivo do OneDrive dentro do placeholder.
-pub fn encode_blob(account_id: &str, item_id: &str) -> Vec<u8> {
+/// Identidade de um arquivo do OneDrive dentro do placeholder, com a data de alteração da nuvem
+/// (segundos desde 1970) quando conhecida.
+pub fn encode_blob(account_id: &str, item_id: &str, modified: Option<i64>) -> Vec<u8> {
     let mut blob = FILE_BLOB.to_vec();
     blob.extend_from_slice(account_id.as_bytes());
     blob.push(0);
     blob.extend_from_slice(item_id.as_bytes());
+    blob.push(0);
+    if let Some(modified) = modified {
+        blob.extend_from_slice(modified.to_string().as_bytes());
+    }
     blob
 }
 
+/// A identidade completa: conta, item e a versão da nuvem (só no formato `f2`).
+pub fn decode_blob_full(blob: &[u8]) -> Option<(String, String, Option<i64>)> {
+    let (rest, v2) = match blob.strip_prefix(FILE_BLOB) {
+        Some(rest) => (rest, true),
+        None => (blob.strip_prefix(FILE_BLOB_V1)?, false),
+    };
+    let mut parts = rest.split(|&byte| byte == 0);
+    let account = std::str::from_utf8(parts.next()?).ok()?;
+    let item = std::str::from_utf8(parts.next()?).ok()?;
+    let modified = if v2 {
+        parts
+            .next()
+            .and_then(|text| std::str::from_utf8(text).ok()?.parse().ok())
+    } else {
+        None
+    };
+    if account.is_empty() || item.is_empty() {
+        return None;
+    }
+    Some((account.to_owned(), item.to_owned(), modified))
+}
+
 pub fn decode_blob(blob: &[u8]) -> Option<(String, String)> {
-    let rest = blob.strip_prefix(FILE_BLOB)?;
-    let split = rest.iter().position(|&byte| byte == 0)?;
-    let account = std::str::from_utf8(&rest[..split]).ok()?;
-    let item = std::str::from_utf8(&rest[split + 1..]).ok()?;
-    Some((account.to_owned(), item.to_owned()))
+    decode_blob_full(blob).map(|(account, item, _)| (account, item))
+}
+
+/// Os dois blobs apontam para o mesmo item da nuvem (a versão guardada não conta).
+pub fn same_item(a: &[u8], b: &[u8]) -> bool {
+    match (decode_blob(a), decode_blob(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a == b,
+    }
 }
 
 /// Recebe cada pedaço baixado e o total recebido até ali.
@@ -60,6 +94,8 @@ pub struct LibraryBackend {
     activity: Arc<ActivityLog>,
     /// Registra o uso de cada arquivo baixado (limite do cache).
     cache: Option<Arc<CacheService>>,
+    /// Leva para a nuvem o que muda na pasta (fase 4). Sem ele, a pasta é só leitura.
+    writer: Option<Arc<crate::writer::WriteService>>,
     runtime: Handle,
     links: Mutex<HashMap<(String, String), Link>>,
 }
@@ -78,6 +114,7 @@ impl LibraryBackend {
             accounts,
             activity,
             cache: None,
+            writer: None,
             runtime,
             links: Mutex::new(HashMap::new()),
         }
@@ -86,6 +123,18 @@ impl LibraryBackend {
     pub fn with_cache(mut self, cache: Arc<CacheService>) -> Self {
         self.cache = Some(cache);
         self
+    }
+
+    pub fn with_writer(mut self, writer: Arc<crate::writer::WriteService>) -> Self {
+        self.writer = Some(writer);
+        self
+    }
+
+    /// O caminho é destino de um renomear que ainda não chegou à nuvem.
+    pub fn protects(&self, path: &str) -> bool {
+        self.writer
+            .as_ref()
+            .is_some_and(|writer| writer.protects(path))
     }
 
     async fn link(
@@ -259,6 +308,14 @@ impl Backend for LibraryBackend {
         let mut seen = std::collections::HashSet::new();
         let mut entries = Vec::new();
         for (_, row) in rows {
+            // Apagado ou renomeado no computador, esperando a nuvem: não volta para a pasta.
+            if self
+                .writer
+                .as_ref()
+                .is_some_and(|writer| writer.hides(&row.path))
+            {
+                continue;
+            }
             if !seen.insert(key(&row.name)) {
                 if !row.is_folder {
                     tracing::warn!(caminho = %row.path, conta = %row.account_id, "arquivo repetido entre contas; fica o da primeira conta");
@@ -272,7 +329,11 @@ impl Backend for LibraryBackend {
                 blob: if row.is_folder {
                     FOLDER_BLOB.to_vec()
                 } else {
-                    encode_blob(&row.account_id, &row.id)
+                    encode_blob(
+                        &row.account_id,
+                        &row.id,
+                        row.modified_at.as_deref().and_then(parse_rfc3339),
+                    )
                 },
                 name: row.name,
             });
@@ -287,6 +348,7 @@ impl Backend for LibraryBackend {
     ) -> Result<(), BackendError> {
         let (account, item) = decode_blob(&request.blob).ok_or(BackendError::NotFound)?;
         let id = self.activity.start(NewTransfer {
+            direction: crate::dto::TransferDirection::Download,
             path: &request.path,
             account_id: &account,
             process: request.process.as_deref(),
@@ -313,6 +375,41 @@ impl Backend for LibraryBackend {
         }
         self.activity.finish(id, error);
         result
+    }
+
+    fn local_changed(&self, path: &str) {
+        if let Some(writer) = &self.writer {
+            writer.note_changed(path);
+        }
+    }
+
+    fn delete_requested(
+        &self,
+        path: &str,
+        is_folder: bool,
+        blob: &[u8],
+    ) -> Result<(), BackendError> {
+        match &self.writer {
+            Some(writer) => writer.request_delete(path, is_folder, blob),
+            None => Err(BackendError::Refused(
+                "a pasta do Acervo é só leitura".into(),
+            )),
+        }
+    }
+
+    fn rename_requested(
+        &self,
+        from: &str,
+        to: &mount::RenameTarget,
+        is_folder: bool,
+        blob: &[u8],
+    ) -> Result<(), BackendError> {
+        match &self.writer {
+            Some(writer) => writer.request_rename(from, to, is_folder, blob),
+            None => Err(BackendError::Refused(
+                "a pasta do Acervo é só leitura".into(),
+            )),
+        }
     }
 }
 
@@ -377,12 +474,22 @@ mod tests {
 
     #[test]
     fn blob_round_trip() {
-        let blob = encode_blob("conta1", "ABC!123");
+        let blob = encode_blob("conta1", "ABC!123", Some(1700000000));
         assert_eq!(
-            decode_blob(&blob),
-            Some(("conta1".into(), "ABC!123".into()))
+            decode_blob_full(&blob),
+            Some(("conta1".into(), "ABC!123".into(), Some(1700000000)))
         );
+        assert_eq!(
+            decode_blob_full(&encode_blob("c", "i", None)),
+            Some(("c".into(), "i".into(), None))
+        );
+        // Placeholders da fase 2 e 3.
+        let old = b"acervo-f1:conta1\0ABC!123";
+        assert_eq!(decode_blob(old), Some(("conta1".into(), "ABC!123".into())));
+        assert!(same_item(old, &blob));
+        assert!(!same_item(&blob, &encode_blob("conta1", "outro", None)));
         assert_eq!(decode_blob(b"outra coisa"), None);
+        assert_eq!(decode_blob(FOLDER_BLOB), None);
     }
 
     #[test]
@@ -603,7 +710,9 @@ mod tests {
             .mount(&h.server)
             .await;
 
-        let (result, data) = h.read(request(encode_blob("B", "b3"), 20, 4..12)).await;
+        let (result, data) = h
+            .read(request(encode_blob("B", "b3", None), 20, 4..12))
+            .await;
 
         result.unwrap();
         assert_eq!(data, b"45678901");
@@ -638,7 +747,9 @@ mod tests {
             .mount(&h.server)
             .await;
 
-        let (result, data) = h.read(request(encode_blob("B", "b3"), 20, 0..4)).await;
+        let (result, data) = h
+            .read(request(encode_blob("B", "b3", None), 20, 0..4))
+            .await;
 
         result.unwrap();
         assert_eq!(data, b"0123");
@@ -648,7 +759,9 @@ mod tests {
     async fn changed_size_and_short_body_are_errors() {
         let h = harness().await;
         h.mock_link("b3", 25, "/dl/b3").await;
-        let (result, _) = h.read(request(encode_blob("B", "b3"), 20, 0..4)).await;
+        let (result, _) = h
+            .read(request(encode_blob("B", "b3", None), 20, 0..4))
+            .await;
         assert!(matches!(result, Err(BackendError::Changed)));
 
         h.mock_link("a2", 10, "/dl/a2").await;
@@ -657,7 +770,9 @@ mod tests {
             .respond_with(ResponseTemplate::new(206).set_body_bytes(b"01".to_vec()))
             .mount(&h.server)
             .await;
-        let (result, _) = h.read(request(encode_blob("A", "a2"), 10, 0..4)).await;
+        let (result, _) = h
+            .read(request(encode_blob("A", "a2", None), 10, 0..4))
+            .await;
         assert!(matches!(result, Err(BackendError::Network(_))));
         assert!(h.activity.snapshot().1[0].error.is_some());
     }

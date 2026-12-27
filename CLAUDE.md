@@ -30,7 +30,12 @@ mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam
 - Fase 3 feita (`docs/PLANO.md` §5.2): limite do cache, fixar/liberar (Explorer, Explorar,
   `acervo-cli fixar`/`liberar`/`cache`) e delta aplicado nos placeholders (`engine::local`).
   Fixar, liberar e medição testados no Windows; apagar/renomear da nuvem só por testes.
-- Próxima: fase 4 (escrita), com lista de ignorados começando por `*.nsp`.
+- Fase 4 feita no código (`docs/PLANO.md` §5.5): `engine::writer` leva para a nuvem arquivos novos
+  e alterados, renomear/mover e apagar (com trava de exclusão em massa e lista de ignorados).
+  Testada no Windows (criar, alterar, 25 MB em blocos, renomear/mover, apagar, Lixeira, trava em
+  massa com `acervo-cli fila confirmar|restaurar`) e no OneDrive real (`acervo-cli teste-escrita`).
+- Próxima: fase 5 (acabamento: instalador com a exclusão do Defender, iniciar com o Windows,
+  unslop nas telas).
 
 ## Estrutura
 
@@ -38,7 +43,7 @@ mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam
 - `crates/engine`: contas, índice SQLite, sincronização, backend da pasta, atividade, config.
 - `crates/mount`: a pasta no Explorer (crate `cloud-filter`). Código real só em `#[cfg(windows)]`.
 - `crates/cli`: `acervo-cli` (`sync`, `tree`, `find`, `collisions`, `stats`, `mount`, `unmount`,
-  `cache`, `fixar`, `liberar`).
+  `cache`, `fixar`, `liberar`, `fila [confirmar|restaurar]`, `teste-escrita`).
 - `app`: Tauri 2 (comandos, bandeja, eventos). `ui`: Angular 22 zoneless + DaisyUI 5, com APIs
   falsas que deixam a interface abrir no navegador (`npm run dev:ui`).
 - Tipos Rust → TypeScript gerados por `ts-rs` ao rodar `cargo test` (em
@@ -94,6 +99,23 @@ mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam
 - Dados antecipados só contam para o Windows depois de gravados: numa leitura sequencial ele pede
   o trecho seguinte enquanto o download anterior ainda chega. Sem `mount::inflight`, cada pedido
   baixava de novo os mesmos bytes. Download grande (fixar) não pode ficar na memória.
+- `GET` na URL de uma sessão de upload devolve só `nextExpectedRanges` (sem `uploadUrl`). Links de
+  download e de upload são pré-autenticados: erros de rede saem sem a URL (`graph::client::network`).
+- Os callbacks de renomear/apagar não são um registro confiável (o Windows pode desfazer a
+  exclusão, e um renomear aprovado pode falhar): `engine::writer` guarda a operação e confere o
+  disco antes de mexer na nuvem. O Explorer apaga movendo para a Lixeira (renomear para fora).
+  Renomear e apagar feitos pelo próprio app não passam pelos callbacks.
+- Entre renomear/apagar no PC e a nuvem mudar, o Windows pode pedir a pasta de novo: sem
+  `WriteService::hides` na listagem, o nome antigo volta do índice; sem `reconcile_keeping`, a
+  passada das mudanças da nuvem apaga o destino do renomear. Renomear também tira a marca de
+  sincronizado sem mudar o conteúdo (`writer::untouched` compara a data com a do blob).
+- O delta manda itens apagados sem `name` (`DriveItem::name` tem `#[serde(default)]`); sem isso a
+  conta inteira para de sincronizar com "error decoding response body".
+- Apagar pela Lixeira gera dois avisos (renomear para fora e apagar); o segundo dá 404, tratado
+  como apagado.
+- O blob dos placeholders mudou para `acervo-f2` (com a data da nuvem); `f1` continua valendo e a
+  reconciliação compara só conta e item (`mount_backend::same_item`), senão todo placeholder antigo
+  seria liberado.
 - Antes de culpar o app por lentidão, comparar com a internet (download público) e com fixar o
   arquivo inteiro: em 26/12/2026 o OneDrive entregava 3,6 MB/s por conexão na conta 3.
 - Apagar placeholder pelo próprio app passa pelo callback `delete`: só o processo do Acervo é

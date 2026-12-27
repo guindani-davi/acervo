@@ -88,14 +88,25 @@ pub fn reconcile(
     fs: &dyn LocalFs,
     expected: &Expected<'_>,
 ) -> Result<ReconcileReport, BackendError> {
+    reconcile_keeping(fs, expected, &|_| false)
+}
+
+/// Como [`reconcile`], sem tocar no que `keep` protege: o destino de um renomear feito no
+/// computador que ainda não chegou à nuvem (o índice não o conhece, e ele seria apagado).
+pub fn reconcile_keeping(
+    fs: &dyn LocalFs,
+    expected: &Expected<'_>,
+    keep: &dyn Fn(&str) -> bool,
+) -> Result<ReconcileReport, BackendError> {
     let mut report = ReconcileReport::default();
-    reconcile_dir(fs, expected, "", &mut report)?;
+    reconcile_dir(fs, expected, keep, "", &mut report)?;
     Ok(report)
 }
 
 fn reconcile_dir(
     fs: &dyn LocalFs,
     expected: &Expected<'_>,
+    keep: &dyn Fn(&str) -> bool,
     dir: &str,
     report: &mut ReconcileReport,
 ) -> Result<(), BackendError> {
@@ -117,10 +128,13 @@ fn reconcile_dir(
             // Arquivo ou pasta comum: não é do Acervo.
             continue;
         };
+        if keep(&path) {
+            continue;
+        }
         let target = wanted.get(&key(&item.name));
         match (item.is_folder, target) {
             (true, Some(entry)) if entry.is_folder => {
-                reconcile_dir(fs, expected, &path, report)?;
+                reconcile_dir(fs, expected, keep, &path, report)?;
             }
             (true, _) => {
                 remove_tree(fs, &path, report);
@@ -132,7 +146,7 @@ fn reconcile_dir(
                 }
                 let changed = item.size != entry.size
                     || item.modified_unix != entry.modified_unix
-                    || state.blob != entry.blob;
+                    || !crate::mount_backend::same_item(&state.blob, &entry.blob);
                 if changed {
                     match fs.replace(&path, entry) {
                         Ok(()) => report.replaced.push(path),
@@ -453,6 +467,20 @@ mod tests {
 
         assert_eq!(report.removed, ["jogos/mario.7z"]);
         assert_eq!(fs.paths(), ["jogos", "jogos/zelda.7z", "jogos/zelda.srm"]);
+    }
+
+    #[test]
+    fn keeps_a_local_rename_the_cloud_does_not_know_yet() {
+        let fs = FakeFs::default();
+        fs.add("sub2", folder("sub2"));
+        fs.add("sub2/a.bin", ph("a.bin", 10, "a", 10));
+        fs.add("velho.zip", ph("velho.zip", 10, "x", 10));
+        let expected = cloud(&[("", vec![dir("sub"), file("novo.zip", 10, "x")])]);
+
+        let report = reconcile_keeping(&fs, &expected, &|path| path == "sub2").unwrap();
+
+        assert_eq!(report.removed, ["velho.zip"]);
+        assert_eq!(fs.paths(), ["sub2", "sub2/a.bin"]);
     }
 
     #[test]

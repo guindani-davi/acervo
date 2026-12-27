@@ -7,7 +7,9 @@ import type { MountStatus } from '../../../core/ipc/bindings/MountStatus';
 import type { LibraryOverview } from '../../../core/ipc/bindings/LibraryOverview';
 import type { SearchResults } from '../../../core/ipc/bindings/SearchResults';
 import type { Settings } from '../../../core/ipc/bindings/Settings';
+import type { AccountSummary } from '../../../core/ipc/bindings/AccountSummary';
 import type { SyncStatus } from '../../../core/ipc/bindings/SyncStatus';
+import type { WriteStatus } from '../../../core/ipc/bindings/WriteStatus';
 
 /** O acervo unificado (lido do índice local) e a sincronização que o mantém. */
 export abstract class ILibraryApi {
@@ -71,4 +73,19 @@ export abstract class ILibraryApi {
 
   /** Mostra o item no Explorer. */
   public abstract reveal(path: string, isFolder: boolean): Observable<void>;
+
+  /** As contas com o espaço livre consultado agora (destino dos arquivos novos). */
+  public abstract accounts(): Observable<AccountSummary[]>;
+
+  /** O que falta ir para a nuvem, exclusões esperando confirmação e problemas. */
+  public abstract writeStatus(): Observable<WriteStatus>;
+
+  /** Cada mudança na fila da escrita. */
+  public abstract writeChanges(): Observable<WriteStatus>;
+
+  /** "Apagar na nuvem": confirma as exclusões em massa. */
+  public abstract confirmDeletes(): Observable<WriteStatus>;
+
+  /** "Restaurar": desfaz as exclusões em massa (os itens voltam para a pasta). */
+  public abstract restoreDeletes(): Observable<WriteStatus>;
 }

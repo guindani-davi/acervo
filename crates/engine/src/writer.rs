@@ -1,0 +1,1556 @@
+//! A escrita (fase 4): o que muda dentro da pasta do Acervo vai para a nuvem.
+//!
+//! - Arquivo novo ou alterado: o Windows avisa ([`WriteService::note_changed`]); depois de uns
+//!   segundos sem mudança e sem nenhum programa gravando, o arquivo sobe. Arquivo novo vai para a
+//!   conta que já tem a pasta (entre essas, a de mais espaço livre) e depois vira placeholder.
+//! - Renomear, mover e apagar: o Windows pede aprovação ([`WriteService::request_rename`],
+//!   [`WriteService::request_delete`]). A operação fica guardada no índice e só vai para a nuvem
+//!   depois de conferir que o disco ficou mesmo daquele jeito (o Windows pode desfazer uma
+//!   exclusão, e um renomear aprovado pode falhar).
+//! - Exclusões juntas que passam do limite esperam confirmação na tela Início.
+//!
+//! Uma operação por vez, numa thread própria. Sem internet, nada se perde: os avisos de arquivo
+//! são refeitos ao abrir (a pasta é percorrida) e renomear/apagar ficam no índice.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use graph::{DriveItem, GraphError, SIMPLE_UPLOAD_MAX, UploadProgress};
+use mount::{BackendError, Entry, LocalItem, MountError, MountHandle, RenameTarget};
+use tokio::runtime::Handle;
+
+use crate::accounts::AccountService;
+use crate::activity::{ActivityLog, NewTransfer};
+use crate::config::ConfigStore;
+use crate::dto::{HeldDelete, TransferDirection, WriteProblem, WriteStatus};
+use crate::error::EngineError;
+use crate::index::{Index, NewWriteOp, SavedUpload, WriteOp, WriteOpKind, key};
+use crate::mount_backend::{
+    FOLDER_BLOB, decode_blob, decode_blob_full, encode_blob, parse_rfc3339,
+};
+use crate::sync::SyncObserver;
+use crate::write_rules::{
+    Candidate, IgnoreList, RESERVE_BYTES, choose_account, conflict_name, needs_confirmation,
+    split_path,
+};
+
+/// Quanto tempo um arquivo precisa ficar sem mudança antes de subir.
+const SETTLE: Duration = Duration::from_secs(5);
+
+/// Quanto tempo renomear/apagar esperam antes de conferir o disco, em segundos.
+const OP_SETTLE_SECS: i64 = 3;
+
+/// Nova tentativa depois de falha de rede, em segundos (dobra a cada falha, até 1 h).
+const RETRY_SECS: i64 = 30;
+const RETRY_MAX_SECS: i64 = 3600;
+
+/// Arquivo em uso: tenta de novo depois disto.
+const BUSY_WAIT: Duration = Duration::from_secs(10);
+
+/// Bloco de upload: múltiplo de 320 KiB, como o OneDrive exige.
+const CHUNK: usize = 32 * 320 * 1024;
+
+/// Espaço livre de cada conta é perguntado de novo depois disto.
+const QUOTA_TTL: Duration = Duration::from_secs(60);
+
+/// Problemas guardados para a interface.
+const PROBLEMS: usize = 50;
+
+pub struct WriteService {
+    index: Arc<Index>,
+    config: Arc<ConfigStore>,
+    accounts: Arc<AccountService>,
+    activity: Arc<ActivityLog>,
+    observer: Arc<dyn SyncObserver>,
+    state: Mutex<State>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    running: Option<Running>,
+    /// Caminhos que mudaram no disco: chave sem maiúsculas → (caminho, não antes de).
+    dirty: HashMap<String, (String, Instant)>,
+    current: Option<String>,
+    problems: VecDeque<WriteProblem>,
+    quotas: HashMap<String, (u64, Instant)>,
+    /// O índice mudou por causa da escrita: avisar as telas quando a fila esvaziar.
+    library_dirty: bool,
+    /// Muda a cada `start`, para uma thread antiga saber que deve parar.
+    generation: u64,
+}
+
+#[derive(Clone)]
+struct Running {
+    handle: Arc<MountHandle>,
+    runtime: Handle,
+}
+
+/// Por que uma operação não terminou.
+#[derive(Debug)]
+enum Failure {
+    /// Algum programa está com o arquivo aberto.
+    InUse,
+    /// Rede, limite do OneDrive, login: tentar de novo depois.
+    Retry(String),
+    /// Já existe um item com esse nome, ou o item mudou na nuvem desde a última leitura.
+    Conflict(String),
+    /// Não adianta repetir sem a pessoa mudar algo (sem espaço, item sumiu...).
+    Permanent(String),
+}
+
+impl Failure {
+    fn message(&self) -> String {
+        match self {
+            Self::InUse => "o arquivo está em uso".into(),
+            Self::Retry(message) | Self::Conflict(message) | Self::Permanent(message) => {
+                message.clone()
+            }
+        }
+    }
+}
+
+impl From<GraphError> for Failure {
+    fn from(error: GraphError) -> Self {
+        match error {
+            GraphError::Conflict(_) => Self::Conflict(error.to_string()),
+            GraphError::InsufficientStorage | GraphError::NotFound(_) => {
+                Self::Permanent(error.to_string())
+            }
+            GraphError::Api { status, .. } if (400..500).contains(&status) && status != 429 => {
+                Self::Permanent(error.to_string())
+            }
+            other => Self::Retry(other.to_string()),
+        }
+    }
+}
+
+impl From<EngineError> for Failure {
+    fn from(error: EngineError) -> Self {
+        match error {
+            EngineError::Graph(error) => error.into(),
+            EngineError::NeedsLogin => Self::Retry("a conta precisa entrar de novo".into()),
+            other => Self::Retry(other.to_string()),
+        }
+    }
+}
+
+impl From<MountError> for Failure {
+    fn from(error: MountError) -> Self {
+        match error {
+            MountError::InUse => Self::InUse,
+            other => Self::Retry(other.to_string()),
+        }
+    }
+}
+
+impl From<std::io::Error> for Failure {
+    fn from(error: std::io::Error) -> Self {
+        // Compartilhamento negado: alguém está gravando.
+        if matches!(error.raw_os_error(), Some(32 | 33)) {
+            Self::InUse
+        } else {
+            Self::Retry(error.to_string())
+        }
+    }
+}
+
+type Outcome = Result<(), Failure>;
+
+/// Para onde vai o conteúdo de um envio.
+enum Target<'a> {
+    New {
+        parent_id: &'a str,
+        name: &'a str,
+    },
+    Replace {
+        item_id: &'a str,
+        if_match: Option<&'a str>,
+    },
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+fn join(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// `path` está dentro de `dir` (ou é ele), sem diferença de maiúsculas.
+fn is_within(path: &str, dir: &str) -> bool {
+    let (path, dir) = (key(path), key(dir));
+    path == dir || path.starts_with(&format!("{dir}/"))
+}
+
+/// O placeholder de um item da nuvem.
+fn entry_for(account_id: &str, item: &DriveItem) -> Entry {
+    let modified = item
+        .last_modified_date_time
+        .as_deref()
+        .and_then(parse_rfc3339);
+    Entry {
+        name: item.name.clone(),
+        is_folder: item.is_folder(),
+        size: if item.is_folder() { 0 } else { item.size },
+        modified_unix: modified,
+        blob: if item.is_folder() {
+            FOLDER_BLOB.to_vec()
+        } else {
+            encode_blob(account_id, &item.id, modified)
+        },
+    }
+}
+
+fn folder_entry(name: &str) -> Entry {
+    Entry {
+        name: name.to_owned(),
+        is_folder: true,
+        size: 0,
+        modified_unix: None,
+        blob: FOLDER_BLOB.to_vec(),
+    }
+}
+
+/// O que falta subir, olhando o disco: arquivos comuns (criados no computador) e placeholders
+/// alterados no computador, fora os ignorados.
+pub fn local_changes(fs: &dyn crate::local::LocalFs, ignore: &IgnoreList) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![String::new()];
+    while let Some(dir) = pending.pop() {
+        let Ok(items) = fs.scan(&dir) else {
+            continue;
+        };
+        for item in items {
+            let path = join(&dir, &item.name);
+            if ignore.is_ignored(&path) {
+                continue;
+            }
+            if item.is_folder {
+                pending.push(path);
+                continue;
+            }
+            match &item.placeholder {
+                None => found.push(path),
+                Some(state) if !state.in_sync => found.push(path),
+                Some(_) => {}
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Placeholder com a mesma data com que foi criado a partir da nuvem: o conteúdo não mudou no
+/// computador, mesmo que o Windows tenha tirado a marca de sincronizado (renomear faz isso).
+fn untouched(local: &LocalItem) -> bool {
+    local
+        .placeholder
+        .as_ref()
+        .and_then(|state| decode_blob_full(&state.blob))
+        .and_then(|(_, _, base)| base)
+        .is_some_and(|base| local.modified_unix == Some(base))
+}
+
+/// Exclusões que estão dentro de outra exclusão da mesma lista não contam de novo.
+pub fn top_level_deletes(paths: &[String]) -> Vec<usize> {
+    (0..paths.len())
+        .filter(|&index| {
+            !paths.iter().enumerate().any(|(other, dir)| {
+                other != index
+                    && is_within(&paths[index], dir)
+                    && (key(dir) != key(&paths[index]) || other < index)
+            })
+        })
+        .collect()
+}
+
+impl WriteService {
+    pub fn new(
+        index: Arc<Index>,
+        config: Arc<ConfigStore>,
+        accounts: Arc<AccountService>,
+        activity: Arc<ActivityLog>,
+        observer: Arc<dyn SyncObserver>,
+    ) -> Self {
+        Self {
+            index,
+            config,
+            accounts,
+            activity,
+            observer,
+            state: Mutex::new(State::default()),
+            wake: Condvar::new(),
+        }
+    }
+
+    /// Liga a escrita para a pasta conectada: percorre o disco atrás do que mudou com o app
+    /// fechado e começa a atender a fila.
+    pub fn start(self: &Arc<Self>, handle: Arc<MountHandle>, runtime: Handle) {
+        let generation = {
+            let mut state = self.state.lock().expect("lock");
+            state.generation += 1;
+            state.running = Some(Running { handle, runtime });
+            state.generation
+        };
+        let service = self.clone();
+        let _ = std::thread::Builder::new()
+            .name("acervo-escrita".into())
+            .spawn(move || {
+                service.initial_scan(generation);
+                service.run(generation);
+            });
+        self.publish();
+    }
+
+    pub fn stop(&self) {
+        {
+            let mut state = self.state.lock().expect("lock");
+            state.running = None;
+            state.generation += 1;
+        }
+        self.wake.notify_all();
+        self.publish();
+    }
+
+    fn running(&self, generation: u64) -> Option<Running> {
+        let state = self.state.lock().expect("lock");
+        (state.generation == generation)
+            .then(|| state.running.clone())
+            .flatten()
+    }
+
+    fn ignore_list(&self) -> IgnoreList {
+        IgnoreList::new(&self.config.get().ignore_patterns())
+    }
+
+    // ---- Avisos do Windows ----
+
+    /// Algo mudou no disco. Só anota: quem decide é a thread da escrita, depois de o arquivo
+    /// ficar quieto.
+    pub fn note_changed(&self, path: &str) {
+        if path.is_empty() {
+            return;
+        }
+        {
+            let mut state = self.state.lock().expect("lock");
+            if state.running.is_none() {
+                return;
+            }
+            state
+                .dirty
+                .insert(key(path), (path.to_owned(), Instant::now() + SETTLE));
+        }
+        self.wake.notify_all();
+    }
+
+    /// Um programa quer apagar um placeholder: anota para apagar na nuvem e deixa o Windows
+    /// apagar.
+    pub fn request_delete(
+        &self,
+        path: &str,
+        is_folder: bool,
+        blob: &[u8],
+    ) -> Result<(), BackendError> {
+        if self.state.lock().expect("lock").running.is_none() {
+            return Err(BackendError::Refused(
+                "o Acervo não está pronto para gravar".into(),
+            ));
+        }
+        let identity = decode_blob(blob);
+        self.index
+            .push_op(&NewWriteOp {
+                kind: WriteOpKind::Delete,
+                path,
+                target: None,
+                is_folder,
+                account_id: identity.as_ref().map(|(account, _)| account.as_str()),
+                item_id: identity.as_ref().map(|(_, item)| item.as_str()),
+                at: now_unix(),
+            })
+            .map_err(|error| BackendError::Other(error.to_string()))?;
+        tracing::info!(
+            caminho = path,
+            pasta = is_folder,
+            "exclusão anotada para a nuvem"
+        );
+        self.wake.notify_all();
+        self.publish();
+        Ok(())
+    }
+
+    /// Um programa quer renomear ou mover um placeholder.
+    pub fn request_rename(
+        &self,
+        from: &str,
+        to: &RenameTarget,
+        is_folder: bool,
+        blob: &[u8],
+    ) -> Result<(), BackendError> {
+        let target = match to {
+            // O Explorer apaga levando para a Lixeira.
+            RenameTarget::RecycleBin => return self.request_delete(from, is_folder, blob),
+            RenameTarget::Outside => {
+                return Err(BackendError::Refused(
+                    "para tirar algo do Acervo, copie e depois apague".into(),
+                ));
+            }
+            RenameTarget::Inside(target) => target.as_str(),
+        };
+        if self.state.lock().expect("lock").running.is_none() {
+            return Err(BackendError::Refused(
+                "o Acervo não está pronto para gravar".into(),
+            ));
+        }
+        if self.ignore_list().is_ignored(target) && !self.ignore_list().is_ignored(from) {
+            return Err(BackendError::Refused(
+                "esse nome está na lista de ignorados (fica só no computador)".into(),
+            ));
+        }
+        // Outro item da nuvem já tem esse caminho (o Windows só vê o que já foi aberto).
+        if key(target) != key(from) {
+            let taken = self
+                .index
+                .items_at(target)
+                .map_err(|error| BackendError::Other(error.to_string()))?;
+            if !taken.is_empty() {
+                return Err(BackendError::Refused(format!(
+                    "já existe {target} no acervo"
+                )));
+            }
+        }
+        let identity = decode_blob(blob);
+        self.index
+            .push_op(&NewWriteOp {
+                kind: WriteOpKind::Rename,
+                path: from,
+                target: Some(target),
+                is_folder,
+                account_id: identity.as_ref().map(|(account, _)| account.as_str()),
+                item_id: identity.as_ref().map(|(_, item)| item.as_str()),
+                at: now_unix(),
+            })
+            .map_err(|error| BackendError::Other(error.to_string()))?;
+        tracing::info!(de = from, para = target, "renomear anotado para a nuvem");
+        self.wake.notify_all();
+        self.publish();
+        Ok(())
+    }
+
+    /// O item está saindo (exclusão ou renomear ainda não feitos na nuvem): a listagem da pasta
+    /// não pode devolvê-lo ao Windows, senão ele volta com o nome antigo antes de a nuvem mudar.
+    pub fn hides(&self, path: &str) -> bool {
+        let Ok(ops) = self.index.ops() else {
+            return false;
+        };
+        ops.iter().any(|op| is_within(path, &op.path))
+    }
+
+    /// O caminho é (ou está dentro do) destino de um renomear que ainda não chegou à nuvem: a
+    /// passada que aplica as mudanças da nuvem não pode apagá-lo.
+    pub fn protects(&self, path: &str) -> bool {
+        let Ok(ops) = self.index.ops() else {
+            return false;
+        };
+        ops.iter()
+            .filter_map(|op| op.target.as_deref())
+            .any(|target| is_within(path, target))
+    }
+
+    // ---- Estado para a interface ----
+
+    pub fn status(&self) -> WriteStatus {
+        let ops = self.index.ops().unwrap_or_default();
+        let state = self.state.lock().expect("lock");
+        let held = ops
+            .iter()
+            .filter(|op| op.held)
+            .map(|op| {
+                let (files, bytes) = self.delete_size(op);
+                HeldDelete {
+                    id: op.id,
+                    path: op.path.clone(),
+                    is_folder: op.is_folder,
+                    files,
+                    bytes,
+                }
+            })
+            .collect();
+        WriteStatus {
+            active: state.running.is_some(),
+            pending: (state.dirty.len() + ops.iter().filter(|op| !op.held).count()) as u64,
+            current: state.current.clone(),
+            held,
+            problems: state.problems.iter().cloned().collect(),
+        }
+    }
+
+    fn publish(&self) {
+        self.observer.write_changed(&self.status());
+    }
+
+    /// "Apagar na nuvem": libera as exclusões que esperavam confirmação.
+    pub fn confirm_deletes(&self) -> crate::error::Result<()> {
+        let held: Vec<i64> = self
+            .index
+            .ops()?
+            .into_iter()
+            .filter(|op| op.held)
+            .map(|op| op.id)
+            .collect();
+        self.index.hold_ops(&held, false)?;
+        tracing::info!(exclusoes = held.len(), "exclusões confirmadas");
+        self.wake.notify_all();
+        self.publish();
+        Ok(())
+    }
+
+    /// "Restaurar": esquece as exclusões e faz os itens voltarem para a pasta.
+    pub fn restore_deletes(&self) -> crate::error::Result<()> {
+        let held: Vec<WriteOp> = self.index.ops()?.into_iter().filter(|op| op.held).collect();
+        let handle = self
+            .state
+            .lock()
+            .expect("lock")
+            .running
+            .as_ref()
+            .map(|running| running.handle.clone());
+        for op in &held {
+            self.index.finish_op(op.id)?;
+            if let Some(handle) = &handle {
+                let (parent, _) = split_path(&op.path);
+                handle.refresh_dir(parent);
+            }
+        }
+        tracing::info!(
+            exclusoes = held.len(),
+            "exclusões desfeitas; os itens voltam"
+        );
+        self.publish();
+        Ok(())
+    }
+
+    fn problem(&self, path: &str, message: String) {
+        tracing::warn!(caminho = path, erro = %message, "não foi para a nuvem");
+        {
+            let mut state = self.state.lock().expect("lock");
+            state
+                .problems
+                .retain(|problem| key(&problem.path) != key(path));
+            state.problems.push_front(WriteProblem {
+                path: path.to_owned(),
+                message,
+                at: now_ms(),
+            });
+            state.problems.truncate(PROBLEMS);
+        }
+        self.publish();
+    }
+
+    fn solved(&self, path: &str) {
+        let mut state = self.state.lock().expect("lock");
+        state
+            .problems
+            .retain(|problem| key(&problem.path) != key(path));
+    }
+
+    // ---- A thread ----
+
+    /// Ao abrir: arquivos comuns (ainda não enviados) e placeholders alterados no computador.
+    fn initial_scan(&self, generation: u64) {
+        let Some(running) = self.running(generation) else {
+            return;
+        };
+        let found = local_changes(running.handle.as_ref(), &self.ignore_list());
+        if !found.is_empty() {
+            tracing::info!(
+                arquivos = found.len(),
+                "arquivos para enviar encontrados ao abrir"
+            );
+        }
+        {
+            let mut state = self.state.lock().expect("lock");
+            let now = Instant::now();
+            for path in found {
+                state.dirty.entry(key(&path)).or_insert((path, now));
+            }
+        }
+        self.publish();
+    }
+
+    fn run(&self, generation: u64) {
+        loop {
+            let Some(running) = self.running(generation) else {
+                return;
+            };
+            let worked = self.tick(&running);
+            if worked {
+                continue;
+            }
+            let notify = {
+                let mut state = self.state.lock().expect("lock");
+                std::mem::take(&mut state.library_dirty)
+            };
+            if notify {
+                self.observer.library_changed();
+            }
+            let state = self.state.lock().expect("lock");
+            if state.generation != generation {
+                return;
+            }
+            let _ = self.wake.wait_timeout(state, Duration::from_secs(1));
+        }
+    }
+
+    /// Atende uma coisa da fila. Devolve se havia algo pronto.
+    fn tick(&self, running: &Running) -> bool {
+        if self.tick_ops(running) {
+            return true;
+        }
+        let next = {
+            let mut state = self.state.lock().expect("lock");
+            let now = Instant::now();
+            let ready = state
+                .dirty
+                .iter()
+                .filter(|(_, (_, not_before))| *not_before <= now)
+                .min_by_key(|(_, (_, not_before))| *not_before)
+                .map(|(key, _)| key.clone());
+            let next = ready.and_then(|key| state.dirty.remove(&key));
+            if let Some((path, _)) = &next {
+                state.current = Some(path.clone());
+            }
+            next
+        };
+        let Some((path, _)) = next else {
+            return false;
+        };
+        self.publish();
+        let result = self.sync_path(running, &path);
+        self.state.lock().expect("lock").current = None;
+        match result {
+            Ok(()) => self.solved(&path),
+            Err(Failure::InUse) => self.retry_path(&path, BUSY_WAIT),
+            Err(Failure::Retry(message)) => {
+                self.problem(&path, message);
+                self.retry_path(&path, Duration::from_secs(RETRY_SECS as u64 * 2));
+            }
+            Err(Failure::Permanent(message) | Failure::Conflict(message)) => {
+                self.problem(&path, message)
+            }
+        }
+        self.publish();
+        true
+    }
+
+    fn retry_path(&self, path: &str, after: Duration) {
+        let mut state = self.state.lock().expect("lock");
+        state
+            .dirty
+            .entry(key(path))
+            .or_insert((path.to_owned(), Instant::now() + after));
+    }
+
+    fn block_on<T>(&self, running: &Running, future: impl std::future::Future<Output = T>) -> T {
+        running.runtime.block_on(future)
+    }
+
+    async fn token(&self, account_id: &str) -> Result<String, Failure> {
+        Ok(self.accounts.access_token(account_id).await?)
+    }
+
+    // ---- Arquivos novos e alterados ----
+
+    fn sync_path(&self, running: &Running, path: &str) -> Outcome {
+        if self.ignore_list().is_ignored(path) {
+            return Ok(());
+        }
+        let Some(item) = running.handle.inspect(path)? else {
+            return Ok(());
+        };
+        if item.is_folder {
+            if item.placeholder.is_none() {
+                // Pasta criada no computador: o que tiver dentro sobe (a pasta é criada na nuvem
+                // junto com o primeiro arquivo).
+                if let Ok(children) = running.handle.scan(path) {
+                    let mut state = self.state.lock().expect("lock");
+                    let now = Instant::now();
+                    for child in children {
+                        let child_path = join(path, &child.name);
+                        state
+                            .dirty
+                            .entry(key(&child_path))
+                            .or_insert((child_path, now));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        match &item.placeholder {
+            None => self.upload_new(running, path, &item),
+            Some(state) if !state.in_sync => self.upload_changed(running, path, &item),
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// Espaço livre de uma conta (guardado por um minuto).
+    fn remaining(&self, running: &Running, account_id: &str) -> Result<u64, Failure> {
+        if let Some((remaining, at)) = self.state.lock().expect("lock").quotas.get(account_id)
+            && at.elapsed() < QUOTA_TTL
+        {
+            return Ok(*remaining);
+        }
+        let remaining = self.block_on(running, async {
+            let token = self.token(account_id).await?;
+            let drive = self.accounts.graph().drive(&token).await?;
+            Ok::<_, Failure>(drive.quota.map_or(u64::MAX, |quota| quota.remaining))
+        })?;
+        self.state
+            .lock()
+            .expect("lock")
+            .quotas
+            .insert(account_id.to_owned(), (remaining, Instant::now()));
+        Ok(remaining)
+    }
+
+    fn spend(&self, account_id: &str, bytes: u64) {
+        if let Some((remaining, _)) = self.state.lock().expect("lock").quotas.get_mut(account_id) {
+            *remaining = remaining.saturating_sub(bytes);
+        }
+    }
+
+    /// Para qual conta vai um arquivo novo nesta pasta.
+    fn place(&self, running: &Running, dir: &str, size: u64) -> Result<String, Failure> {
+        let parts: Vec<&str> = dir.split('/').filter(|part| !part.is_empty()).collect();
+        let mut candidates = Vec::new();
+        let mut last_error = None;
+        for record in self.config.get().accounts {
+            if self
+                .index
+                .base_item_id(&record.id)
+                .map_err(Failure::from)?
+                .is_none()
+            {
+                continue;
+            }
+            let mut depth = 0;
+            for len in (1..=parts.len()).rev() {
+                let prefix = parts[..len].join("/");
+                if self
+                    .index
+                    .folder_id(&record.id, &prefix)
+                    .map_err(Failure::from)?
+                    .is_some()
+                {
+                    depth = len;
+                    break;
+                }
+            }
+            match self.remaining(running, &record.id) {
+                Ok(remaining) => candidates.push(Candidate {
+                    account_id: record.id,
+                    depth,
+                    remaining,
+                }),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        if candidates.is_empty()
+            && let Some(error) = last_error
+        {
+            return Err(error);
+        }
+        choose_account(&candidates, size, RESERVE_BYTES)
+            .map(|candidate| candidate.account_id.clone())
+            .map_err(|error| Failure::Permanent(error.to_string()))
+    }
+
+    /// Garante a pasta `dir` na conta, criando o que faltar, e devolve o ID dela. As pastas
+    /// criadas no computador viram placeholders.
+    fn ensure_folders(
+        &self,
+        running: &Running,
+        account_id: &str,
+        dir: &str,
+    ) -> Result<String, Failure> {
+        let mut current = self
+            .index
+            .base_item_id(account_id)
+            .map_err(Failure::from)?
+            .ok_or_else(|| Failure::Retry("a conta ainda não sincronizou".into()))?;
+        let mut path = String::new();
+        let mut cloud_path = String::new();
+        for part in dir.split('/').filter(|part| !part.is_empty()) {
+            path = join(&path, part);
+            match self
+                .index
+                .folder_id(account_id, &path)
+                .map_err(Failure::from)?
+            {
+                Some(id) => {
+                    current = id;
+                    cloud_path = join(&cloud_path, part);
+                }
+                None => {
+                    let item = self.block_on(running, async {
+                        let token = self.token(account_id).await?;
+                        Ok::<_, Failure>(
+                            self.accounts
+                                .graph()
+                                .create_folder(&token, &current, part)
+                                .await?,
+                        )
+                    })?;
+                    cloud_path = join(&cloud_path, &item.name);
+                    self.index
+                        .place(account_id, &item, &cloud_path)
+                        .map_err(Failure::from)?;
+                    tracing::info!(pasta = %path, conta = account_id, "pasta criada na nuvem");
+                    current = item.id;
+                }
+            }
+            // Pasta criada no computador: passa a ser do Acervo.
+            if let Ok(Some(local)) = running.handle.inspect(&path)
+                && local.placeholder.is_none()
+                && let Err(error) = running.handle.convert(&path, &folder_entry(part))
+            {
+                tracing::debug!(pasta = %path, %error, "pasta continua comum");
+            }
+        }
+        Ok(current)
+    }
+
+    fn upload_new(&self, running: &Running, path: &str, local: &LocalItem) -> Outcome {
+        let (dir, name) = split_path(path);
+        let account_id = self.place(running, dir, local.size)?;
+        let parent_id = self.ensure_folders(running, &account_id, dir)?;
+        tracing::info!(caminho = path, conta = %account_id, bytes = local.size, "enviando arquivo novo");
+        let result = self.send(
+            running,
+            path,
+            local,
+            &account_id,
+            Target::New {
+                parent_id: &parent_id,
+                name,
+            },
+        );
+        let item = match result {
+            Err(Failure::Conflict(_)) => {
+                // Já existe na nuvem um item com esse nome que o índice ainda não conhece.
+                return self.upload_conflict(running, path, local, &account_id, &parent_id);
+            }
+            other => other?,
+        };
+        self.finish_upload(running, path, local, &account_id, &item, false)
+    }
+
+    fn upload_changed(&self, running: &Running, path: &str, local: &LocalItem) -> Outcome {
+        let state = local.placeholder.as_ref().expect("placeholder");
+        let Some((account_id, item_id, base)) = decode_blob_full(&state.blob) else {
+            return Ok(());
+        };
+        if state.on_disk < local.size && !untouched(local) {
+            // Um programa que grava o arquivo baixa tudo antes; parcial aqui não é alteração.
+            tracing::debug!(
+                caminho = path,
+                "placeholder fora de sincronia sem conteúdo completo"
+            );
+            return Ok(());
+        }
+        let cloud = self.block_on(running, async {
+            let token = self.token(&account_id).await?;
+            match self.accounts.graph().item(&token, &item_id).await {
+                Ok(item) => Ok(Some(item)),
+                Err(GraphError::NotFound(_)) => Ok(None),
+                Err(error) => Err(Failure::from(error)),
+            }
+        })?;
+        let (dir, name) = split_path(path);
+        let Some(cloud) = cloud else {
+            // Apagado na nuvem enquanto era alterado aqui: sobe como arquivo novo.
+            let parent_id = self.ensure_folders(running, &account_id, dir)?;
+            let item = self.send(
+                running,
+                path,
+                local,
+                &account_id,
+                Target::New {
+                    parent_id: &parent_id,
+                    name,
+                },
+            )?;
+            return self.finish_upload(running, path, local, &account_id, &item, true);
+        };
+        let cloud_modified = cloud
+            .last_modified_date_time
+            .as_deref()
+            .and_then(parse_rfc3339);
+        if untouched(local) && cloud_modified == base && cloud.size == local.size {
+            // O Windows tira a marca de sincronizado ao renomear, sem o conteúdo mudar.
+            running
+                .handle
+                .mark_synced(path, &entry_for(&account_id, &cloud))?;
+            return Ok(());
+        }
+        if base.is_some() && cloud_modified != base {
+            // Mudou nos dois lados: a versão do computador sobe com outro nome.
+            let parent_id = match cloud.parent_id() {
+                Some(parent) => parent.to_owned(),
+                None => self.ensure_folders(running, &account_id, dir)?,
+            };
+            return self.upload_conflict(running, path, local, &account_id, &parent_id);
+        }
+        tracing::info!(caminho = path, conta = %account_id, bytes = local.size, "enviando alteração");
+        let result = self.send(
+            running,
+            path,
+            local,
+            &account_id,
+            Target::Replace {
+                item_id: &item_id,
+                if_match: cloud.e_tag.as_deref(),
+            },
+        );
+        let item = match result {
+            Err(Failure::Conflict(_)) => {
+                // A nuvem mudou entre a leitura e o envio: olha de novo daqui a pouco.
+                self.retry_path(path, SETTLE);
+                return Ok(());
+            }
+            other => other?,
+        };
+        self.finish_upload(running, path, local, &account_id, &item, true)
+    }
+
+    /// Depois do envio: o índice já conhece o item e o arquivo vira placeholder sincronizado.
+    /// Se o arquivo mudou durante o envio, fica para subir de novo.
+    fn finish_upload(
+        &self,
+        running: &Running,
+        path: &str,
+        before: &LocalItem,
+        account_id: &str,
+        item: &DriveItem,
+        was_placeholder: bool,
+    ) -> Outcome {
+        let (dir, _) = split_path(path);
+        let cloud_path = join(&self.cloud_dir(account_id, dir), &item.name);
+        self.index
+            .place(account_id, item, &cloud_path)
+            .map_err(Failure::from)?;
+        self.spend(account_id, item.size);
+        self.state.lock().expect("lock").library_dirty = true;
+        let entry = entry_for(account_id, item);
+        let now = running.handle.inspect(path)?;
+        let unchanged = now.as_ref().is_some_and(|now| {
+            now.size == before.size && now.modified_unix == before.modified_unix
+        });
+        if !unchanged {
+            tracing::info!(caminho = path, "mudou durante o envio; sobe de novo");
+            if !was_placeholder {
+                running.handle.adopt(path, &entry.blob)?;
+            }
+            self.retry_path(path, SETTLE);
+            return Ok(());
+        }
+        if was_placeholder {
+            running.handle.mark_synced(path, &entry)?;
+        } else {
+            running.handle.convert(path, &entry)?;
+        }
+        tracing::info!(
+            caminho = path,
+            conta = account_id,
+            bytes = item.size,
+            "arquivo na nuvem"
+        );
+        Ok(())
+    }
+
+    /// O caminho da pasta na conta, com os nomes como estão na nuvem.
+    fn cloud_dir(&self, account_id: &str, dir: &str) -> String {
+        if dir.is_empty() {
+            return String::new();
+        }
+        self.index
+            .items_at(dir)
+            .ok()
+            .and_then(|items| {
+                items
+                    .into_iter()
+                    .find(|item| item.account_id == account_id && item.is_folder)
+            })
+            .map_or_else(|| dir.to_owned(), |item| item.path)
+    }
+
+    /// Já existe na nuvem outra versão com esse nome: a do computador sobe como
+    /// "nome (conflito PC)" e o arquivo local passa a ter esse nome. A versão da nuvem volta a
+    /// aparecer com o nome original.
+    fn upload_conflict(
+        &self,
+        running: &Running,
+        path: &str,
+        local: &LocalItem,
+        account_id: &str,
+        parent_id: &str,
+    ) -> Outcome {
+        let (dir, name) = split_path(path);
+        let conflict = conflict_name(name);
+        let conflict_path = join(dir, &conflict);
+        if running.handle.inspect(&conflict_path)?.is_some() {
+            return Err(Failure::Permanent(format!(
+                "conflito: a nuvem tem outra versão e {conflict_path} já existe"
+            )));
+        }
+        let item = self.send(
+            running,
+            path,
+            local,
+            account_id,
+            Target::New {
+                parent_id,
+                name: &conflict,
+            },
+        )?;
+        running.handle.rename_local(path, &conflict_path)?;
+        let was_placeholder = local.placeholder.is_some();
+        let renamed = LocalItem {
+            name: conflict.clone(),
+            ..local.clone()
+        };
+        self.finish_upload(
+            running,
+            &conflict_path,
+            &renamed,
+            account_id,
+            &item,
+            was_placeholder,
+        )?;
+        running.handle.refresh_dir(dir);
+        self.problem(
+            path,
+            format!("a nuvem tinha outra versão; a do computador foi salva como {conflict}"),
+        );
+        Ok(())
+    }
+
+    /// Envia o conteúdo do arquivo: numa chamada só até 4 MB, senão em blocos, continuando uma
+    /// sessão guardada se o arquivo for o mesmo.
+    fn send(
+        &self,
+        running: &Running,
+        path: &str,
+        local: &LocalItem,
+        account_id: &str,
+        target: Target<'_>,
+    ) -> Result<DriveItem, Failure> {
+        let mut file = running.handle.open_stable(path)?;
+        let size = file.metadata()?.len();
+        let transfer = self.activity.start(NewTransfer {
+            direction: TransferDirection::Upload,
+            path,
+            account_id,
+            process: None,
+            range: 0..size,
+            file_size: size,
+        });
+        let result = if size <= SIMPLE_UPLOAD_MAX {
+            let mut content = Vec::with_capacity(size as usize);
+            file.read_to_end(&mut content)
+                .map_err(Failure::from)
+                .and_then(|_| {
+                    self.block_on(running, async {
+                        let token = self.token(account_id).await?;
+                        let graph = self.accounts.graph();
+                        let item = match target {
+                            Target::New { parent_id, name } => {
+                                graph.upload_new(&token, parent_id, name, content).await?
+                            }
+                            Target::Replace { item_id, if_match } => {
+                                graph
+                                    .upload_replace(&token, item_id, content, if_match)
+                                    .await?
+                            }
+                        };
+                        Ok::<_, Failure>(item)
+                    })
+                })
+                .inspect(|_| self.activity.progress(transfer, size))
+        } else {
+            self.send_chunks(
+                running, path, local, account_id, &target, &mut file, size, transfer,
+            )
+        };
+        self.activity
+            .finish(transfer, result.as_ref().err().map(Failure::message));
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_chunks(
+        &self,
+        running: &Running,
+        path: &str,
+        local: &LocalItem,
+        account_id: &str,
+        target: &Target<'_>,
+        file: &mut std::fs::File,
+        size: u64,
+        transfer: crate::activity::TransferId,
+    ) -> Result<DriveItem, Failure> {
+        let graph = self.accounts.graph();
+        // Uma sessão guardada só serve para o mesmo arquivo, do mesmo tamanho e data.
+        let saved = self
+            .index
+            .saved_upload(path)
+            .map_err(Failure::from)?
+            .filter(|saved| {
+                saved.size == size
+                    && saved.modified == local.modified_unix
+                    && saved.account_id == account_id
+                    && match target {
+                        Target::New { parent_id, name } => {
+                            saved.parent_id.as_deref() == Some(*parent_id)
+                                && saved.name.as_deref() == Some(*name)
+                        }
+                        Target::Replace { item_id, .. } => {
+                            saved.item_id.as_deref() == Some(*item_id)
+                        }
+                    }
+            });
+        for attempt in 0..2 {
+            let resumed = match (&saved, attempt) {
+                (Some(saved), 0) => self
+                    .block_on(running, graph.upload_status(&saved.upload_url))
+                    .ok()
+                    .map(|session| (saved.upload_url.clone(), session.next_offset().unwrap_or(0))),
+                _ => None,
+            };
+            let (upload_url, mut offset) = match resumed {
+                Some(resumed) => {
+                    tracing::info!(caminho = path, de = resumed.1, "continuando envio");
+                    resumed
+                }
+                None => {
+                    let session = self.block_on(running, async {
+                        let token = self.token(account_id).await?;
+                        let session = match target {
+                            Target::New { parent_id, name } => {
+                                graph.upload_session_new(&token, parent_id, name).await?
+                            }
+                            Target::Replace { item_id, if_match } => {
+                                graph
+                                    .upload_session_replace(&token, item_id, *if_match)
+                                    .await?
+                            }
+                        };
+                        Ok::<_, Failure>(session)
+                    })?;
+                    let (item_id, parent_id, name) = match target {
+                        Target::New { parent_id, name } => (
+                            None,
+                            Some((*parent_id).to_owned()),
+                            Some((*name).to_owned()),
+                        ),
+                        Target::Replace { item_id, .. } => {
+                            (Some((*item_id).to_owned()), None, None)
+                        }
+                    };
+                    self.index
+                        .save_upload(
+                            path,
+                            &SavedUpload {
+                                upload_url: session.upload_url.clone(),
+                                size,
+                                modified: local.modified_unix,
+                                account_id: account_id.to_owned(),
+                                item_id,
+                                parent_id,
+                                name,
+                            },
+                        )
+                        .map_err(Failure::from)?;
+                    (session.upload_url, 0)
+                }
+            };
+            let mut buffer = vec![0u8; CHUNK];
+            loop {
+                file.seek(SeekFrom::Start(offset))?;
+                let want = CHUNK.min((size - offset) as usize);
+                file.read_exact(&mut buffer[..want])?;
+                let result = self.block_on(
+                    running,
+                    graph.upload_chunk(&upload_url, offset, size, buffer[..want].to_vec()),
+                );
+                match result {
+                    Ok(UploadProgress::Next(next)) => {
+                        offset = next;
+                        self.activity.progress(transfer, offset);
+                    }
+                    Ok(UploadProgress::Done(item)) => {
+                        let _ = self.index.forget_upload(path);
+                        self.activity.progress(transfer, size);
+                        return Ok(*item);
+                    }
+                    Err(GraphError::UploadExpired) if attempt == 0 => {
+                        let _ = self.index.forget_upload(path);
+                        break;
+                    }
+                    Err(error) => {
+                        if matches!(error, GraphError::Conflict(_)) {
+                            let _ = self.index.forget_upload(path);
+                            self.block_on(running, graph.cancel_upload(&upload_url));
+                        }
+                        return Err(error.into());
+                    }
+                }
+            }
+        }
+        Err(Failure::Retry(
+            "a sessão de upload venceu duas vezes".into(),
+        ))
+    }
+
+    // ---- Renomear e apagar ----
+
+    /// Atende a próxima operação guardada que estiver pronta. Devolve se havia alguma.
+    fn tick_ops(&self, running: &Running) -> bool {
+        let Ok(ops) = self.index.ops() else {
+            return false;
+        };
+        let now = now_unix();
+        let ready: Vec<&WriteOp> = ops
+            .iter()
+            .filter(|op| !op.held && op.next_try_at <= now && op.created_at + OP_SETTLE_SECS <= now)
+            .collect();
+        if ready.is_empty() {
+            return false;
+        }
+        // Trava de exclusão em massa: o que ainda não foi confirmado é somado junto.
+        let confirmed = self.index.confirmed_ops().unwrap_or_default();
+        let deletes: Vec<&WriteOp> = ops
+            .iter()
+            .filter(|op| op.kind == WriteOpKind::Delete && !op.held && !confirmed.contains(&op.id))
+            .collect();
+        if !deletes.is_empty() {
+            let paths: Vec<String> = deletes.iter().map(|op| op.path.clone()).collect();
+            let (mut files, mut bytes) = (0, 0);
+            for index in top_level_deletes(&paths) {
+                let (f, b) = self.delete_size(deletes[index]);
+                files += f;
+                bytes += b;
+            }
+            if needs_confirmation(files, bytes) {
+                let ids: Vec<i64> = deletes.iter().map(|op| op.id).collect();
+                let _ = self.index.hold_ops(&ids, true);
+                tracing::warn!(
+                    arquivos = files,
+                    bytes,
+                    "exclusão em massa: esperando confirmação na tela Início"
+                );
+                self.publish();
+                return true;
+            }
+        }
+        // Renomear antes de apagar; exclusões da pasta mais de fora para a mais de dentro.
+        let op = ready
+            .iter()
+            .min_by_key(|op| {
+                (
+                    op.kind == WriteOpKind::Delete,
+                    op.path.matches('/').count(),
+                    op.id,
+                )
+            })
+            .copied()
+            .expect("lista não vazia");
+        let label = op.target.clone().unwrap_or_else(|| op.path.clone());
+        self.state.lock().expect("lock").current = Some(label.clone());
+        self.publish();
+        let result = match op.kind {
+            WriteOpKind::Rename => self.apply_rename(running, op),
+            WriteOpKind::Delete => self.apply_delete(running, op),
+        };
+        self.state.lock().expect("lock").current = None;
+        match result {
+            Ok(()) => {
+                let _ = self.index.finish_op(op.id);
+                if op.kind == WriteOpKind::Delete && op.is_folder {
+                    // O que estava dentro já foi junto com a pasta.
+                    for inner in ops.iter().filter(|other| {
+                        other.id != op.id
+                            && other.kind == WriteOpKind::Delete
+                            && is_within(&other.path, &op.path)
+                    }) {
+                        let _ = self.index.finish_op(inner.id);
+                    }
+                }
+                self.solved(&label);
+            }
+            Err(Failure::Permanent(message) | Failure::Conflict(message)) => {
+                let _ = self.index.finish_op(op.id);
+                self.problem(&label, message);
+            }
+            Err(failure) => {
+                let wait = (RETRY_SECS << op.attempts.min(7)).min(RETRY_MAX_SECS);
+                let message = failure.message();
+                let _ = self.index.retry_op(op.id, &message, now_unix() + wait);
+                if !matches!(failure, Failure::InUse) {
+                    self.problem(&label, message);
+                }
+            }
+        }
+        self.publish();
+        true
+    }
+
+    /// Quantos arquivos e bytes uma exclusão tira da nuvem.
+    fn delete_size(&self, op: &WriteOp) -> (u64, u64) {
+        if let (Some(account), Some(item)) = (&op.account_id, &op.item_id) {
+            return match self.index.item(account, item) {
+                Ok(Some(found)) => (1, found.size),
+                _ => (1, 0),
+            };
+        }
+        self.index
+            .items_at(&op.path)
+            .unwrap_or_default()
+            .iter()
+            .filter(|item| item.is_folder == op.is_folder)
+            .map(|item| {
+                self.index
+                    .subtree_size(&item.account_id, &item.id)
+                    .unwrap_or((1, item.size))
+            })
+            .fold((0, 0), |(files, bytes), (f, b)| (files + f, bytes + b))
+    }
+
+    /// Os itens da nuvem atingidos por uma operação: o do placeholder (arquivo) ou os de todas as
+    /// contas com esse caminho (pasta).
+    fn op_items(&self, op: &WriteOp) -> Vec<(String, String)> {
+        if let (Some(account), Some(item)) = (&op.account_id, &op.item_id) {
+            return vec![(account.clone(), item.clone())];
+        }
+        self.index
+            .items_at(&op.path)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|item| item.is_folder == op.is_folder)
+            .map(|item| (item.account_id, item.id))
+            .collect()
+    }
+
+    fn apply_rename(&self, running: &Running, op: &WriteOp) -> Outcome {
+        let target = op.target.as_deref().unwrap_or_default();
+        // O Windows aprovou, mas o renomear pode ter falhado ou sido desfeito.
+        let Some(local) = running.handle.inspect(target)? else {
+            tracing::info!(de = %op.path, para = target, "renomear não aconteceu no disco; ignorado");
+            return Ok(());
+        };
+        if key(target) != key(&op.path) && running.handle.inspect(&op.path)?.is_some() {
+            tracing::info!(de = %op.path, para = target, "o item continua no lugar; ignorado");
+            return Ok(());
+        }
+        let (from_dir, from_name) = split_path(&op.path);
+        let (to_dir, to_name) = split_path(target);
+        let moved = key(from_dir) != key(to_dir);
+        let items = self.op_items(op);
+        if items.is_empty() {
+            // Item que a nuvem não tem (ainda não tinha subido): sobe com o nome novo.
+            self.note_changed(target);
+            return Ok(());
+        }
+        for (account_id, item_id) in &items {
+            let new_parent = if moved {
+                Some(self.ensure_folders(running, account_id, to_dir)?)
+            } else {
+                None
+            };
+            let new_name = (from_name != to_name).then_some(to_name);
+            let item = self.block_on(running, async {
+                let token = self.token(account_id).await?;
+                Ok::<_, Failure>(
+                    self.accounts
+                        .graph()
+                        .move_item(&token, item_id, new_name, new_parent.as_deref())
+                        .await?,
+                )
+            })?;
+            if op.is_folder {
+                // Nome e pai novos da pasta; os caminhos de tudo dentro dela saem disso.
+                self.index
+                    .apply(account_id, std::slice::from_ref(&item))
+                    .map_err(Failure::from)?;
+                self.index
+                    .rebuild_account_paths(account_id)
+                    .map_err(Failure::from)?;
+            } else {
+                let cloud_path = join(&self.cloud_dir(account_id, to_dir), &item.name);
+                self.index
+                    .place(account_id, &item, &cloud_path)
+                    .map_err(Failure::from)?;
+                // A nuvem pode ter mudado a data: o placeholder acompanha, sem liberar nada.
+                let synced = local
+                    .placeholder
+                    .as_ref()
+                    .is_some_and(|state| state.in_sync);
+                if (synced || untouched(&local)) && local.size == item.size {
+                    running
+                        .handle
+                        .mark_synced(target, &entry_for(account_id, &item))?;
+                }
+            }
+        }
+        self.state.lock().expect("lock").library_dirty = true;
+        tracing::info!(de = %op.path, para = target, "renomeado na nuvem");
+        Ok(())
+    }
+
+    fn apply_delete(&self, running: &Running, op: &WriteOp) -> Outcome {
+        if running.handle.inspect(&op.path)?.is_some() {
+            // Exclusão desfeita (ou o item voltou): nada a fazer.
+            tracing::info!(caminho = %op.path, "o item continua no disco; exclusão ignorada");
+            return Ok(());
+        }
+        for (account_id, item_id) in self.op_items(op) {
+            self.block_on(running, async {
+                let token = self.token(&account_id).await?;
+                Ok::<_, Failure>(self.accounts.graph().delete_item(&token, &item_id).await?)
+            })?;
+            self.index
+                .forget_item(&account_id, &item_id)
+                .map_err(Failure::from)?;
+        }
+        self.state.lock().expect("lock").library_dirty = true;
+        tracing::info!(caminho = %op.path, "apagado na nuvem (vai para a lixeira do OneDrive)");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mount::{Pin, PlaceholderState};
+
+    struct Disk(HashMap<String, Vec<LocalItem>>);
+
+    impl crate::local::LocalFs for Disk {
+        fn scan(&self, dir: &str) -> Result<Vec<LocalItem>, MountError> {
+            Ok(self.0.get(dir).cloned().unwrap_or_default())
+        }
+        fn remove(&self, _path: &str) -> Result<(), MountError> {
+            unreachable!()
+        }
+        fn replace(&self, _path: &str, _entry: &Entry) -> Result<(), MountError> {
+            unreachable!()
+        }
+        fn dehydrate(&self, _path: &str) -> Result<u64, MountError> {
+            unreachable!()
+        }
+    }
+
+    fn local(name: &str, folder: bool, placeholder: Option<bool>) -> LocalItem {
+        LocalItem {
+            name: name.into(),
+            is_folder: folder,
+            size: 1,
+            modified_unix: None,
+            accessed_unix: None,
+            placeholder: placeholder.map(|in_sync| PlaceholderState {
+                blob: Vec::new(),
+                on_disk: 1,
+                pin: Pin::Unspecified,
+                in_sync,
+            }),
+        }
+    }
+
+    #[test]
+    fn finds_new_and_changed_files_but_not_ignored_ones() {
+        let disk = Disk(HashMap::from([
+            (
+                String::new(),
+                vec![local("Jogos", true, Some(true)), local("nova", true, None)],
+            ),
+            (
+                "Jogos".into(),
+                vec![
+                    local("rom.zip", false, Some(true)),
+                    local("rom.srm", false, None),
+                    local("jogo.nsp", false, None),
+                    local("editado.txt", false, Some(false)),
+                ],
+            ),
+            ("nova".into(), vec![local("a.txt", false, None)]),
+        ]));
+        let ignore = IgnoreList::new(crate::write_rules::DEFAULT_IGNORE);
+        assert_eq!(
+            local_changes(&disk, &ignore),
+            ["Jogos/editado.txt", "Jogos/rom.srm", "nova/a.txt"]
+        );
+    }
+
+    #[test]
+    fn deletes_inside_another_delete_count_once() {
+        let paths: Vec<String> = [
+            "Jogos/gb",
+            "Jogos/gb/a.zip",
+            "Jogos/GB/b.zip",
+            "Livros/x.pdf",
+        ]
+        .iter()
+        .map(|path| (*path).to_owned())
+        .collect();
+        assert_eq!(top_level_deletes(&paths), [0, 3]);
+        let same: Vec<String> = vec!["a".into(), "A".into()];
+        assert_eq!(top_level_deletes(&same), [0]);
+    }
+
+    #[test]
+    fn within_ignores_case_and_partial_names() {
+        assert!(is_within("Jogos/GB/a.zip", "jogos/gb"));
+        assert!(is_within("jogos/gb", "Jogos/GB"));
+        assert!(!is_within("jogos/gba/a.zip", "jogos/gb"));
+    }
+
+    #[test]
+    fn graph_errors_become_retry_or_permanent() {
+        assert!(matches!(
+            Failure::from(GraphError::InsufficientStorage),
+            Failure::Permanent(_)
+        ));
+        assert!(matches!(
+            Failure::from(GraphError::Conflict("x".into())),
+            Failure::Conflict(_)
+        ));
+        assert!(matches!(
+            Failure::from(GraphError::Throttled),
+            Failure::Retry(_)
+        ));
+        assert!(matches!(
+            Failure::from(GraphError::Api {
+                status: 500,
+                code: String::new(),
+                message: String::new()
+            }),
+            Failure::Retry(_)
+        ));
+    }
+}

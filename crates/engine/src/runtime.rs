@@ -11,6 +11,7 @@ use crate::cache::CacheService;
 use crate::config::{ConfigFile, ConfigStore, MAX_CACHE_LIMIT_GB};
 use crate::dto::{
     AccountRef, ActivitySnapshot, CacheStatus, LibraryEntry, LocalState, MountStatus, Settings,
+    WriteStatus,
 };
 use crate::error::{EngineError, Result};
 use crate::index::{Index, key};
@@ -19,6 +20,7 @@ use crate::local;
 use crate::mount_backend::LibraryBackend;
 use crate::paths::AppPaths;
 use crate::sync::{SyncObserver, SyncService};
+use crate::writer::WriteService;
 
 #[derive(Clone)]
 pub struct Engine {
@@ -29,6 +31,7 @@ pub struct Engine {
     pub sync: Arc<SyncService>,
     pub activity: Arc<ActivityLog>,
     pub cache: Arc<CacheService>,
+    pub writer: Arc<WriteService>,
     observer: Arc<dyn SyncObserver>,
     default_mount_dir: PathBuf,
     mount: Arc<Mutex<MountState>>,
@@ -94,13 +97,18 @@ impl SyncObserver for RefreshMount {
     fn cache_changed(&self, status: &CacheStatus) {
         self.inner.cache_changed(status);
     }
+
+    fn write_changed(&self, status: &WriteStatus) {
+        self.inner.write_changed(status);
+    }
 }
 
 /// O delta já está no índice: leva para os placeholders que existem no disco.
 fn apply_cloud_changes(handle: &mount::MountHandle, backend: &LibraryBackend) {
     use mount::Backend;
     let expected = |dir: &str| backend.list(dir);
-    match local::reconcile(handle, &expected) {
+    let keep = |path: &str| backend.protects(path);
+    match local::reconcile_keeping(handle, &expected, &keep) {
         Ok(report) => {
             if !report.removed.is_empty() || !report.replaced.is_empty() {
                 tracing::info!(
@@ -152,8 +160,17 @@ impl Engine {
             cache: cache.clone(),
             running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
+        let activity = Arc::new(ActivityLog::new(observer.clone()));
+        let writer = Arc::new(WriteService::new(
+            index.clone(),
+            config.clone(),
+            accounts.clone(),
+            activity.clone(),
+            observer.clone(),
+        ));
         Self {
-            activity: Arc::new(ActivityLog::new(observer.clone())),
+            activity,
+            writer,
             mount,
             default_mount_dir,
             library: Arc::new(Library::new(index.clone(), config.clone())),
@@ -204,9 +221,10 @@ impl Engine {
                 self.config.clone(),
                 self.accounts.clone(),
                 self.activity.clone(),
-                runtime,
+                runtime.clone(),
             )
-            .with_cache(self.cache.clone()),
+            .with_cache(self.cache.clone())
+            .with_writer(self.writer.clone()),
         );
         let options = mount::MountOptions {
             path: path.clone(),
@@ -244,7 +262,8 @@ impl Engine {
         if let Some(handle) = handle {
             // O que mudou na nuvem enquanto o app estava fechado.
             apply_cloud_changes(&handle, &backend);
-            self.cache.start(handle);
+            self.cache.start(handle.clone());
+            self.writer.start(handle, runtime);
         }
         self.observer.mount_changed(&status);
     }
@@ -252,6 +271,7 @@ impl Engine {
     /// Desconecta a pasta (ao sair do app). Os placeholders continuam no disco.
     pub fn stop_mount(&self) {
         self.cache.stop();
+        self.writer.stop();
         // Descartar o handle desconecta (no Windows).
         let mut state = self.mount.lock().expect("lock");
         state.backend.take();
@@ -333,6 +353,7 @@ impl Engine {
         Settings {
             sync_interval_minutes: config.sync_interval_minutes(),
             cache_limit_gb: config.cache_limit_gb(),
+            ignore: config.ignore_patterns(),
         }
     }
 
@@ -343,6 +364,7 @@ impl Engine {
         self.config.update(|config| {
             config.sync_interval_minutes = Some(settings.sync_interval_minutes.clamp(1, 24 * 60));
             config.cache_limit_gb = Some(settings.cache_limit_gb.clamp(1, MAX_CACHE_LIMIT_GB));
+            config.ignore = Some(normalize_patterns(&settings.ignore));
             Ok(())
         })?;
         self.sync.request_sync();
@@ -352,6 +374,32 @@ impl Engine {
         }
         Ok(self.settings())
     }
+}
+
+impl Engine {
+    pub fn write_status(&self) -> WriteStatus {
+        self.writer.status()
+    }
+
+    /// Confirma as exclusões em massa que esperavam na tela Início.
+    pub fn confirm_deletes(&self) -> Result<()> {
+        self.writer.confirm_deletes()
+    }
+
+    /// Desfaz as exclusões em massa: os itens voltam para a pasta.
+    pub fn restore_deletes(&self) -> Result<()> {
+        self.writer.restore_deletes()
+    }
+}
+
+/// Sem espaços nas pontas, sem linhas vazias e sem repetidos.
+fn normalize_patterns(patterns: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    patterns
+        .iter()
+        .map(|pattern| pattern.trim().to_owned())
+        .filter(|pattern| !pattern.is_empty() && seen.insert(pattern.to_lowercase()))
+        .collect()
 }
 
 /// O estado de um item a partir do que está no disco.
@@ -398,6 +446,17 @@ mod tests {
                 in_sync: true,
             }),
         }
+    }
+
+    #[test]
+    fn ignore_patterns_are_cleaned() {
+        let patterns = vec![
+            " *.nsp ".to_owned(),
+            String::new(),
+            "*.NSP".to_owned(),
+            "Thumbs.db".to_owned(),
+        ];
+        assert_eq!(normalize_patterns(&patterns), ["*.nsp", "Thumbs.db"]);
     }
 
     #[test]

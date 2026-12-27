@@ -6,6 +6,7 @@ import { formatBytes } from '../../../../core/formatting/bytes';
 import { BytesPipe } from '../../../../core/formatting/bytes.pipe';
 import { swatchFor } from '../../../../ui/account-swatch';
 import { ConfirmService } from '../../../../ui/confirm-dialog/confirm.service';
+import type { HeldDelete } from '../../../../core/ipc/bindings/HeldDelete';
 import { SyncStateLabel } from '../../components/sync-state-label';
 import { SyncStore } from '../../state/sync.store';
 
@@ -45,6 +46,23 @@ export class Home {
       'Liberar',
     );
     if (confirmed) this.sync.freeCache();
+  }
+
+  protected heldFiles(held: readonly HeldDelete[]): number {
+    return held.reduce((sum, item) => sum + item.files, 0);
+  }
+
+  protected heldBytes(held: readonly HeldDelete[]): number {
+    return held.reduce((sum, item) => sum + item.bytes, 0);
+  }
+
+  /** Apagar na nuvem depois de confirmar (vai para a lixeira do OneDrive). */
+  protected async confirmDeletes(files: number): Promise<void> {
+    const confirmed = await this.confirm.ask(
+      `Apagar ${files === 1 ? '1 arquivo' : `${files} arquivos`} na nuvem? Eles vão para a lixeira do OneDrive, onde ficam por 30 dias.`,
+      'Apagar na nuvem',
+    );
+    if (confirmed) this.sync.answerDeletes(true);
   }
 
   protected readonly attention = computed(() =>

@@ -433,6 +433,61 @@ O log do app agora tem uma linha "trecho baixado" por pedido (processo, início,
 bytes, tamanho pedido, tempo do link, do primeiro byte e total): é a forma
 confiável de medir quanto cada programa baixa.
 
+### 5.5 Escrita (fase 4)
+
+**Implementada em 27/12/2026** (`engine::writer`, `engine::write_rules`, callbacks em
+`mount::windows`). O que muda na pasta vai para a nuvem:
+
+- **Arquivo novo ou alterado:** o observador da pasta avisa; depois de 5 s sem mudança e sem
+  nenhum programa gravando (o arquivo é aberto deixando os outros só lerem), ele sobe. Até 4 MB
+  numa chamada; acima disso, sessão de upload em blocos de 10 MB, guardada no índice para
+  continuar depois de reabrir o app. Arquivo novo nunca sobrescreve (`conflictBehavior=fail`).
+  Depois do envio, o arquivo vira placeholder ligado ao item, com a data da nuvem, e o índice já
+  recebe o item (o delta que vem depois não muda nada). Se mudar durante o envio, sobe de novo.
+- **Destino:** a conta que já tem mais da pasta de destino; entre essas, a de mais espaço livre.
+  Conta que não comporta o arquivo mais 1 GB de folga é pulada, e as pastas que faltam são criadas
+  na próxima. Nenhuma conta com espaço: o arquivo fica só local e aparece como problema.
+- **Conflito:** o placeholder guarda a data da nuvem em que foi criado (formato `acervo-f2`). Se a
+  nuvem mudou desde então, a versão do computador sobe como "nome (conflito PC).ext" e a da
+  nuvem volta com o nome original. A troca de conteúdo usa `If-Match` com o eTag lido antes.
+- **Renomear e mover:** dentro da mesma conta (`PATCH`); a pasta de destino é criada na conta se
+  faltar. Pasta que existe em várias contas é renomeada em todas. Renomear para um caminho que já
+  existe no índice, para um nome ignorado ou para fora do Acervo é recusado. Mover para a Lixeira
+  do Windows é o jeito do Explorer apagar e vira exclusão.
+- **Apagar:** vai para a lixeira do OneDrive. A operação fica no índice (`write_ops`) e só vai
+  para a nuvem depois de conferir que o item sumiu mesmo do disco (o Windows pode desfazer uma
+  exclusão). Acima de 50 arquivos ou 5 GB de uma vez, espera confirmação na tela Início
+  ("Apagar na nuvem" ou "Restaurar").
+- **Ignorados:** `*.nsp`, `~$*`, `*.tmp`, `*.part`, `*.crdownload`, `.~lock.*`, `desktop.ini`,
+  `Thumbs.db`, editáveis em Configurações. Valem para o nome de qualquer parte do caminho.
+- Ao abrir, a pasta é percorrida atrás de arquivos comuns e placeholders alterados com o app
+  fechado. `acervo-cli fila` mostra o mesmo sem o app.
+
+Testado contra o OneDrive real com `acervo-cli teste-escrita` (16 verificações: pasta, envio
+pequeno e em blocos, sessão retomada, `If-Match`, nome repetido recusado, renomear, mover,
+apagar). Notas do teste: a consulta de uma sessão de upload (`GET uploadUrl`) não devolve o
+`uploadUrl`; e links de download/upload são pré-autenticados, então erros de rede vão para o log
+sem a URL.
+
+**Testado no Windows em 27/12/2026**, em `Acervo/_teste-acervo`: arquivo novo (pasta criada na
+nuvem), arquivo de 25 MB em blocos, alteração, `.nsp` ignorado, renomear arquivo e pasta, mover
+para pasta criada no PC, apagar de vez, apagar pela Lixeira, trava de exclusão em massa (60
+arquivos segurados; restaurar e confirmar pelo `acervo-cli fila`). Problemas achados e corrigidos
+no teste:
+
+- Entre renomear/apagar no PC e a nuvem mudar, o Windows pode pedir a pasta de novo, e o nome
+  antigo voltava do índice: a listagem esconde itens com operação pendente (`WriteService::hides`).
+- A passada que aplica as mudanças da nuvem apagava o destino de um renomear que o índice ainda
+  não conhecia: ela agora pula esses caminhos (`local::reconcile_keeping`).
+- Renomear tira a marca de sincronizado sem mudar o conteúdo: placeholder com a mesma data da
+  nuvem guardada no blob é tratado como não alterado (não sobe de novo).
+- Renomear pasta não gravava o nome novo no índice antes de recalcular os caminhos.
+- O delta manda itens apagados sem `name`: a leitura falhava e a conta parava de sincronizar (já
+  acontecia antes da fase 4 numa das contas).
+- O `.srm` do Pokemon Yellow já existia na nuvem com outro conteúdo: a versão do PC subiu como
+  "(conflito PC)" e a da nuvem voltou com o nome original. Fica para o usuário escolher qual
+  manter.
+
 ## 6. Servidor Ubuntu (Jellyfin, música)
 
 **Recomendação: no servidor, use rclone e não o Acervo, pelo menos por
@@ -515,7 +570,7 @@ exigiria listar centenas de milhares de itens a cada visita.
 | **1. Índice** ✔ (falta ver quais hashes vêm: `acervo-cli stats`) | delta de todas as contas para o SQLite, só dentro de `Acervo/`; árvore unificada; telas **Início**, **Explorar** (navegar/buscar) e **Colisões**; **verificar quais hashes vêm** | Linux/Windows |
 | **2. Montagem só leitura (MVP)** ✔ no Windows: pastas aparecem, um `.zip` abre pelo Explorer e o RetroArch roda pela pasta. Eden não abre `.nsz` (§5.4) | sync root, placeholders populados sob demanda e **hidratação parcial por intervalo**. **Aqui o RetroArch já funciona** (escaneamento manual). Tela **Atividade**. Medir quanto RetroArch/Eden leem. | Windows |
 | **3. Cache e pin** ✔ no Windows: fixar/liberar (Explorer, Explorar e CLI), cache medido e limite liberando os usados há mais tempo. Delta nos placeholders coberto por testes, sem teste real com mudança na nuvem | limite de cache configurável na tela Configurações (50 GB padrão), ações de fixar/liberar no Explorar, com remoção dos menos usados, pin/unpin, status no Explorer, delta aplicado nos placeholders | Windows |
-| **4. Escrita** | criar/renomear/apagar local → nuvem, placement por espaço livre | Windows |
+| **4. Escrita** ✔ no Windows: criar, alterar, arquivo grande, renomear, mover, apagar, Lixeira e trava de exclusão em massa (§5.5) | criar/renomear/apagar local → nuvem, placement por espaço livre | Windows |
 | **5. Acabamento** | iniciar com o Windows, instalador, passes do unslop | Windows |
 
 Em paralelo, e independente: montar o servidor com rclone (§6).
@@ -526,7 +581,7 @@ compila para `x86_64-pc-windows-*`.
 
 ## 8. Decisões registradas
 
-- Começa só leitura, e a escrita vem na fase 4.
+- Começa só leitura, e a escrita vem na fase 4 (feita, §5.5).
 - As contas são complementares, sem duplicatas.
 - Tudo na nuvem, nada de manter `jogos\` local.
 - Raiz do Acervo = união das pastas `Acervo/` na raiz de cada conta.

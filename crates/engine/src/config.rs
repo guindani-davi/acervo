@@ -34,6 +34,9 @@ pub struct AppConfig {
     /// Limite do cache local, em GB (`None` = padrão). Arquivos fixados não contam.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_limit_gb: Option<u32>,
+    /// Padrões de arquivos que ficam só no computador (`None` = os padrões do app).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore: Option<Vec<String>>,
     #[serde(default, rename = "account")]
     pub accounts: Vec<AccountRecord>,
 }
@@ -49,6 +52,17 @@ impl AppConfig {
         self.cache_limit_gb
             .unwrap_or(DEFAULT_CACHE_LIMIT_GB)
             .clamp(1, MAX_CACHE_LIMIT_GB)
+    }
+
+    /// Padrões ignorados pela escrita.
+    pub fn ignore_patterns(&self) -> Vec<String> {
+        match &self.ignore {
+            Some(patterns) => patterns.clone(),
+            None => crate::write_rules::DEFAULT_IGNORE
+                .iter()
+                .map(|pattern| (*pattern).to_owned())
+                .collect(),
+        }
     }
 
     /// O limite em bytes (GB de 1024³, como o Windows e a interface mostram).
@@ -166,6 +180,7 @@ mod tests {
             sync_interval_minutes: Some(10),
             mount_path: None,
             cache_limit_gb: Some(80),
+            ignore: Some(vec!["*.nsp".into(), "*.iso".into()]),
             accounts: vec![AccountRecord {
                 id: "u1".into(),
                 email: "a@outlook.com".into(),

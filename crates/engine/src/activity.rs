@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::dto::{ProcessUsage, Transfer};
+use crate::dto::{ProcessUsage, Transfer, TransferDirection};
 use crate::sync::SyncObserver;
 
 /// Quantos downloads terminados ficam no histórico.
@@ -37,6 +37,7 @@ pub struct ActivityLog {
 pub struct TransferId(u64);
 
 pub struct NewTransfer<'a> {
+    pub direction: TransferDirection,
     pub path: &'a str,
     pub account_id: &'a str,
     pub process: Option<&'a str>,
@@ -61,6 +62,7 @@ impl ActivityLog {
                 id,
                 Transfer {
                     id,
+                    direction: transfer.direction,
                     path: transfer.path.to_owned(),
                     account_id: transfer.account_id.to_owned(),
                     process: transfer.process.map(str::to_owned),
@@ -107,6 +109,14 @@ impl ActivityLog {
             };
             transfer.finished_at = Some(now_ms());
             transfer.error = error;
+            if transfer.direction == TransferDirection::Upload {
+                // Envios ficam no histórico, mas não entram na conta do que cada programa baixou.
+                state.recent.push_front(transfer);
+                state.recent.truncate(HISTORY);
+                drop(state);
+                self.observer.activity_changed();
+                return;
+            }
             state.total_bytes += transfer.bytes_done;
             let name = transfer
                 .process
@@ -166,6 +176,7 @@ mod tests {
 
     fn start(log: &ActivityLog, path: &str, process: Option<&str>) -> TransferId {
         log.start(NewTransfer {
+            direction: TransferDirection::Download,
             path,
             account_id: "a1",
             process,

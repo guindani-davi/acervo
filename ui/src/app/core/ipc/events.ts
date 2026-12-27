@@ -7,6 +7,7 @@ export const LIBRARY_CHANGED_EVENT = 'library-changed';
 export const ACTIVITY_CHANGED_EVENT = 'activity-changed';
 export const MOUNT_STATUS_EVENT = 'mount-status';
 export const CACHE_STATUS_EVENT = 'cache-status';
+export const WRITE_STATUS_EVENT = 'write-status';
 
 /** Escuta um evento do Rust enquanto houver inscrição. */
 export function event<T>(name: string): Observable<T> {

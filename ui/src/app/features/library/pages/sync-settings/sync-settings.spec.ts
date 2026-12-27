@@ -27,7 +27,7 @@ describe('SyncSettings', () => {
     input.dispatchEvent(new Event('change'));
     await fixture.whenStable();
 
-    expect(api.settingsValue).toEqual({ syncIntervalMinutes: 5, cacheLimitGb: 80 });
+    expect(api.settingsValue).toMatchObject({ syncIntervalMinutes: 5, cacheLimitGb: 80 });
   });
 
   it('volta ao limite atual se o valor for inválido', async () => {
@@ -50,6 +50,36 @@ describe('SyncSettings', () => {
     fifteen.click();
     await fixture.whenStable();
 
-    expect(api.settingsValue).toEqual({ syncIntervalMinutes: 15, cacheLimitGb: 50 });
+    expect(api.settingsValue).toMatchObject({ syncIntervalMinutes: 15, cacheLimitGb: 50 });
+  });
+
+  it('mostra o espaço livre de cada conta para os arquivos novos', async () => {
+    const { element } = await render();
+    const text = element.textContent!.replace(/\s+/g, ' ');
+
+    expect(text).toContain('acervo.tres@outlook.com 1 TB livres');
+    expect(text).toContain('familia@outlook.com 4 GB livres');
+  });
+
+  it('grava a lista de ignorados sem linhas vazias', async () => {
+    const { api, fixture, element } = await render();
+    const textarea = element.querySelector<HTMLTextAreaElement>('textarea')!;
+    const save = [...element.querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('Salvar lista'),
+    )!;
+    expect(textarea.value.split('\n')).toContain('*.nsp');
+    expect(save.disabled).toBe(true);
+
+    textarea.value = '*.nsp\n\n  *.iso  \nThumbs.db';
+    textarea.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+    expect(save.disabled).toBe(false);
+    save.click();
+    await fixture.whenStable();
+
+    expect(api.settingsValue).toMatchObject({
+      cacheLimitGb: 50,
+      ignore: ['*.nsp', '*.iso', 'Thumbs.db'],
+    });
   });
 });

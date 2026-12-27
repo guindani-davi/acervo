@@ -1,5 +1,6 @@
 import { DatePipe } from '@angular/common';
 import { Component, inject } from '@angular/core';
+import { RouterLink } from '@angular/router';
 import { BytesPipe } from '../../../../core/formatting/bytes.pipe';
 import { formatRelative } from '../../../../core/formatting/relative-time';
 import type { Transfer } from '../../../../core/ipc/bindings/Transfer';
@@ -12,7 +13,7 @@ import { SyncStore } from '../../state/sync.store';
  */
 @Component({
   selector: 'app-activity',
-  imports: [DatePipe, BytesPipe],
+  imports: [DatePipe, BytesPipe, RouterLink],
   providers: [ActivityStore],
   templateUrl: './activity.html',
 })
@@ -35,6 +36,7 @@ export class Activity {
 
   /** Parte do arquivo que o trecho representa, para ver leituras parciais de relance. */
   protected share(transfer: Transfer): string {
+    if (transfer.direction === 'upload') return 'enviado';
     if (transfer.fileSize === 0) return '';
     const share = ((transfer.end - transfer.start) / transfer.fileSize) * 100;
     if (share >= 99.5) return 'arquivo inteiro';
@@ -43,5 +45,9 @@ export class Activity {
 
   protected when(transfer: Transfer): string {
     return formatRelative(transfer.finishedAt ?? transfer.startedAt, this.sync.now());
+  }
+
+  protected ago(at: number): string {
+    return formatRelative(at, this.sync.now());
   }
 }

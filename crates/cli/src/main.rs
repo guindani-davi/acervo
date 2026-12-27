@@ -4,6 +4,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
+
+mod write_test;
 use engine::accounts::LOGIN_TIMEOUT;
 use engine::dto::{AccountStatus, AccountSummary, SyncState, SyncStatus};
 use engine::paths::AppPaths;
@@ -54,6 +56,11 @@ enum Command {
     Fixar { path: String },
     /// "Liberar espaço" (caminho relativo ao acervo; o app libera se estiver aberto)
     Liberar { path: String },
+    /// O que falta ir para a nuvem: arquivos novos ou alterados, renomear e apagar. Com
+    /// `confirmar` ou `restaurar`, responde às exclusões em massa (como os botões do Início)
+    Fila { acao: Option<String> },
+    /// Testa a escrita no OneDrive numa pasta descartável (`_teste-acervo`, que vai para a lixeira)
+    TesteEscrita,
 }
 
 /// Mostra o andamento da sincronização no terminal.
@@ -235,6 +242,75 @@ async fn run(cli: Cli) -> Result<(), EngineError> {
                 .map_err(|error| EngineError::Config(error.to_string()))?;
             println!("Marcado para liberar espaço. O Acervo libera enquanto estiver aberto.");
         }
+        Command::Fila { acao: Some(acao) } => {
+            let held: Vec<_> = engine
+                .index
+                .ops()?
+                .into_iter()
+                .filter(|op| op.held)
+                .collect();
+            match acao.as_str() {
+                "confirmar" => {
+                    let ids: Vec<i64> = held.iter().map(|op| op.id).collect();
+                    engine.index.hold_ops(&ids, false)?;
+                    println!("{} exclusões confirmadas; o app apaga na nuvem.", ids.len());
+                }
+                "restaurar" => {
+                    for op in &held {
+                        engine.index.finish_op(op.id)?;
+                    }
+                    println!(
+                        "{} exclusões desfeitas; os itens voltam ao abrir a pasta.",
+                        held.len()
+                    );
+                }
+                other => {
+                    return Err(EngineError::Config(format!(
+                        "ação desconhecida: {other} (use confirmar ou restaurar)"
+                    )));
+                }
+            }
+        }
+        Command::Fila { acao: None } => {
+            let fs = engine::local::OfflineFs {
+                root: engine.mount_path(),
+            };
+            let ignore =
+                engine::write_rules::IgnoreList::new(&engine.config.get().ignore_patterns());
+            let files = engine::writer::local_changes(&fs, &ignore);
+            let ops = engine.index.ops()?;
+            if files.is_empty() && ops.is_empty() {
+                println!("Nada esperando para ir à nuvem.");
+            }
+            if !files.is_empty() {
+                println!("Arquivos para enviar ({}):", files.len());
+                for path in files.iter().take(50) {
+                    println!("  {path}");
+                }
+                if files.len() > 50 {
+                    println!("  … e mais {}", files.len() - 50);
+                }
+            }
+            for op in &ops {
+                let action = match (&op.kind, &op.target) {
+                    (engine::index::WriteOpKind::Rename, Some(target)) => {
+                        format!("renomear {} → {target}", op.path)
+                    }
+                    (engine::index::WriteOpKind::Rename, None) => format!("renomear {}", op.path),
+                    (engine::index::WriteOpKind::Delete, _) => format!("apagar {}", op.path),
+                };
+                let state = if op.held {
+                    "  (esperando confirmação na tela Início)".to_owned()
+                } else {
+                    op.last_error
+                        .as_ref()
+                        .map(|error| format!("  (falhou {}×: {error})", op.attempts))
+                        .unwrap_or_default()
+                };
+                println!("{action}{state}");
+            }
+        }
+        Command::TesteEscrita => write_test::run(service).await?,
         Command::Stats => {
             let overview = engine.library.overview()?;
             for account in &overview.accounts {

@@ -309,6 +309,9 @@ pub struct Settings {
     pub sync_interval_minutes: u32,
     /// Limite do cache local, em GB.
     pub cache_limit_gb: u32,
+    /// Padrões de arquivos que ficam só no computador (um por item, com `*` e `?`).
+    #[serde(default)]
+    pub ignore: Vec<String>,
 }
 
 // ---- Fase 2: pasta no Explorer e atividade ----
@@ -331,13 +334,23 @@ pub enum MountStatus {
     },
 }
 
-/// Um download feito para atender a leitura de um programa.
+/// Baixando da nuvem (leitura de um programa) ou enviando (escrita).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum TransferDirection {
+    Download,
+    Upload,
+}
+
+/// Um download feito para atender a leitura de um programa, ou um envio para a nuvem.
 #[derive(Debug, Clone, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct Transfer {
     #[ts(type = "number")]
     pub id: u64,
+    pub direction: TransferDirection,
     /// Caminho relativo à pasta do Acervo.
     pub path: String,
     pub account_id: String,
@@ -386,4 +399,51 @@ pub struct ActivitySnapshot {
     #[ts(type = "number")]
     pub total_bytes: u64,
     pub accounts: Vec<AccountRef>,
+}
+
+// ---- Fase 4: escrita ----
+
+/// Exclusões feitas juntas que passaram do limite e esperam confirmação.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HeldDelete {
+    #[ts(type = "number")]
+    pub id: i64,
+    pub path: String,
+    pub is_folder: bool,
+    /// Arquivos que saem da nuvem (numa pasta, tudo dentro dela).
+    #[ts(type = "number")]
+    pub files: u64,
+    #[ts(type = "number")]
+    pub bytes: u64,
+}
+
+/// Algo que não foi para a nuvem.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WriteProblem {
+    pub path: String,
+    pub message: String,
+    /// Milissegundos desde 1970.
+    #[ts(type = "number")]
+    pub at: i64,
+}
+
+/// O andamento da escrita: o que falta enviar, o que espera confirmação e o que falhou.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WriteStatus {
+    /// A pasta está conectada e a escrita está ligada.
+    pub active: bool,
+    /// Arquivos e operações esperando a vez.
+    #[ts(type = "number")]
+    pub pending: u64,
+    /// O que está sendo enviado agora.
+    pub current: Option<String>,
+    pub held: Vec<HeldDelete>,
+    /// Problemas recentes, do mais novo para o mais antigo.
+    pub problems: Vec<WriteProblem>,
 }

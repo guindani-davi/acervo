@@ -86,6 +86,8 @@ Comandos:
 | `cache` | quanto do acervo está no computador, o limite e os maiores arquivos |
 | `fixar <caminho>` | "Sempre manter neste dispositivo" (o app baixa, se estiver aberto) |
 | `liberar <caminho>` | "Liberar espaço" (o app libera, se estiver aberto) |
+| `fila [confirmar\|restaurar]` | o que falta ir para a nuvem; com `confirmar`/`restaurar`, responde às exclusões em massa |
+| `teste-escrita` | testa a escrita no OneDrive numa pasta descartável (`Acervo/_teste-acervo`, que termina na lixeira) |
 
 Usa a mesma configuração, o mesmo índice e o mesmo cofre de credenciais do app. Com o app aberto,
 os dois disputam o índice; prefira um de cada vez.
@@ -102,10 +104,13 @@ Atividade mostra quanto cada programa baixou.
   antigo é desfeito e o novo é criado.
 - Para tirar a pasta do Windows, feche o app e rode `acervo-cli unmount`. O que não estava baixado
   some da pasta. O conteúdo no OneDrive não é tocado.
-- Por enquanto é só leitura: apagar ou renomear dentro da pasta é recusado.
+- O que é criado, alterado, renomeado ou apagado dentro da pasta vai para a nuvem (fase 4). Arquivo
+  novo vai para a conta que já tem a pasta dele; entre essas, a de mais espaço livre. O que foi
+  apagado vai para a lixeira do OneDrive. A lista de ignorados (Configurações › Sincronização,
+  começando por `*.nsp`) fica só no computador.
 - Depois de cada sincronização, as pastas já abertas voltam a ser consultadas: os arquivos novos do
-  OneDrive aparecem ao abrir a pasta de novo. Arquivos apagados ou renomeados na nuvem continuam
-  aparecendo até a fase 3.
+  OneDrive aparecem ao abrir a pasta de novo, e o que foi apagado ou renomeado na nuvem sai do
+  disco (arquivos criados no computador nunca são apagados).
 
 ## Log
 

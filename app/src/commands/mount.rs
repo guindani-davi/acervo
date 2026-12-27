@@ -1,4 +1,4 @@
-use engine::dto::{ActivitySnapshot, CacheStatus, CommandError, MountStatus};
+use engine::dto::{ActivitySnapshot, CacheStatus, CommandError, MountStatus, WriteStatus};
 use tauri::AppHandle;
 
 use super::CommandResult;
@@ -76,4 +76,26 @@ pub fn pin_path(app: AppHandle, path: String) -> CommandResult<()> {
 #[tauri::command]
 pub fn free_path(app: AppHandle, path: String) -> CommandResult<()> {
     Ok(crate::engine(&app).free(&path)?)
+}
+
+/// O andamento da escrita: fila, exclusões esperando confirmação e problemas.
+#[tauri::command]
+pub fn write_status(app: AppHandle) -> WriteStatus {
+    crate::engine(&app).write_status()
+}
+
+/// "Apagar na nuvem": confirma as exclusões em massa.
+#[tauri::command]
+pub fn confirm_deletes(app: AppHandle) -> CommandResult<WriteStatus> {
+    let engine = crate::engine(&app);
+    engine.confirm_deletes()?;
+    Ok(engine.write_status())
+}
+
+/// "Restaurar": desfaz as exclusões em massa (os itens voltam para a pasta).
+#[tauri::command]
+pub fn restore_deletes(app: AppHandle) -> CommandResult<WriteStatus> {
+    let engine = crate::engine(&app);
+    engine.restore_deletes()?;
+    Ok(engine.write_status())
 }

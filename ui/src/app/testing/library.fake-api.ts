@@ -11,7 +11,9 @@ import type { Transfer } from '../core/ipc/bindings/Transfer';
 import type { LibraryOverview } from '../core/ipc/bindings/LibraryOverview';
 import type { SearchResults } from '../core/ipc/bindings/SearchResults';
 import type { Settings } from '../core/ipc/bindings/Settings';
+import type { AccountSummary } from '../core/ipc/bindings/AccountSummary';
 import type { SyncStatus } from '../core/ipc/bindings/SyncStatus';
+import type { WriteStatus } from '../core/ipc/bindings/WriteStatus';
 import { IpcError } from '../core/ipc/ipc-error';
 import { ILibraryApi } from '../features/library/data/i.library.api';
 
@@ -96,6 +98,48 @@ export function sampleStatuses(now = Date.now()): SyncStatus[] {
   ];
 }
 
+/** Padrões ignorados por padrão (os mesmos de `engine::write_rules::DEFAULT_IGNORE`). */
+export const DEFAULT_IGNORE = [
+  '*.nsp',
+  '~$*',
+  '*.tmp',
+  '*.part',
+  '*.crdownload',
+  '.~lock.*',
+  'desktop.ini',
+  'Thumbs.db',
+];
+
+/** A escrita de exemplo: um save subindo, uma exclusão em massa e um problema. */
+export function sampleWrite(now = Date.now()): WriteStatus {
+  return {
+    active: true,
+    pending: 2,
+    current: 'jogos/gb/Pokemon Yellow.srm',
+    held: [{ id: 1, path: 'filmes', isFolder: true, files: 2, bytes: 11.1 * GB }],
+    problems: [
+      {
+        path: 'filmes/Novo filme.mkv',
+        message: 'nenhuma conta tem espaço para o arquivo',
+        at: now - 5 * MINUTE,
+      },
+    ],
+  };
+}
+
+/** Contas com espaço livre, para Configurações › Gravação. */
+export function sampleAccounts(): AccountSummary[] {
+  const free = [310, 42, 1029, 4];
+  return SAMPLE_ACCOUNT_REFS.map((ref, index) => ({
+    id: ref.id,
+    email: ref.email,
+    displayName: null,
+    baseFolder: 'Acervo',
+    status: { kind: 'ready' },
+    quota: { total: 1100 * GB, used: (1100 - free[index]!) * GB, remaining: free[index]! * GB },
+  }));
+}
+
 /** Downloads de exemplo: o RetroArch lendo uma ROM e o Eden lendo só o começo dos jogos. */
 export function sampleActivity(now = Date.now()): ActivitySnapshot {
   const transfer = (
@@ -109,6 +153,7 @@ export function sampleActivity(now = Date.now()): ActivitySnapshot {
     error: string | null = null,
   ): Transfer => ({
     id,
+    direction: 'download',
     path,
     accountId: 'a1',
     process,
@@ -120,8 +165,23 @@ export function sampleActivity(now = Date.now()): ActivitySnapshot {
     finishedAt: finishedAgo === null ? null : now - finishedAgo,
     error,
   });
+  const upload: Transfer = {
+    id: 10,
+    direction: 'upload',
+    path: 'jogos/gb/Pokemon Yellow.srm',
+    accountId: 'a3',
+    process: null,
+    start: 0,
+    end: 32 * 1024,
+    fileSize: 32 * 1024,
+    bytesDone: 12 * 1024,
+    startedAt: now - 1_000,
+    finishedAt: null,
+    error: null,
+  };
   return {
     active: [
+      upload,
       transfer(
         9,
         'jogos/ps2/God of War (USA).7z',
@@ -202,7 +262,14 @@ interface Row {
 export class LibraryFakeApi extends ILibraryApi {
   public files: SampleFile[];
   public statuses: SyncStatus[];
-  public settingsValue: Settings = { syncIntervalMinutes: 5, cacheLimitGb: 50 };
+  public settingsValue: Settings = {
+    syncIntervalMinutes: 5,
+    cacheLimitGb: 50,
+    ignore: [...DEFAULT_IGNORE],
+  };
+  public write: WriteStatus = sampleWrite();
+  public accountList: AccountSummary[] = sampleAccounts();
+  public readonly writeEvents = new Subject<WriteStatus>();
   public syncRequests = 0;
   public mount: MountStatus = { kind: 'active', path: 'C:\\Users\\davi\\Acervo' };
   public activitySnapshot: ActivitySnapshot = sampleActivity();
@@ -296,9 +363,14 @@ export class LibraryFakeApi extends ILibraryApi {
   }
 
   public override saveSettings(settings: Settings): Observable<Settings> {
+    const seen = new Set<string>();
     this.settingsValue = {
       syncIntervalMinutes: Math.min(Math.max(settings.syncIntervalMinutes, 1), 1440),
       cacheLimitGb: Math.min(Math.max(Math.round(settings.cacheLimitGb), 1), 100_000),
+      ignore: settings.ignore
+        .map((pattern) => pattern.trim())
+        .filter((pattern) => pattern && !seen.has(pattern.toLowerCase()))
+        .filter((pattern) => seen.add(pattern.toLowerCase())),
     };
     this.cacheEvents.next(this.cacheValue());
     return this.reply(this.settingsValue);
@@ -369,6 +441,28 @@ export class LibraryFakeApi extends ILibraryApi {
   public override reveal(path: string): Observable<void> {
     this.reveals.push(path);
     return this.reply(undefined);
+  }
+
+  public override accounts(): Observable<AccountSummary[]> {
+    return this.reply(this.accountList);
+  }
+
+  public override writeStatus(): Observable<WriteStatus> {
+    return this.reply(this.write);
+  }
+
+  public override writeChanges(): Observable<WriteStatus> {
+    return this.writeEvents;
+  }
+
+  public override confirmDeletes(): Observable<WriteStatus> {
+    this.write = { ...this.write, held: [], pending: this.write.pending + 1 };
+    return this.reply(this.write);
+  }
+
+  public override restoreDeletes(): Observable<WriteStatus> {
+    this.write = { ...this.write, held: [] };
+    return this.reply(this.write);
   }
 
   /** Uso do cache a partir de `local`. */
