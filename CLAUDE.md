@@ -141,7 +141,9 @@ mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam
 - Na abertura, `WriteService::start` (religar e adotar movimentos) roda antes de
   `apply_cloud_changes`: ao contrário, a passada da nuvem apagava do disco o arquivo movido com o
   app fechado. O cache nunca libera placeholder fora de sincronia (`mount::local::dehydrate`).
-- A escrita tem uma thread de operações e duas de envio (`UPLOAD_WORKERS`); um envio e uma
+- A escrita tem uma thread de operações e três de envio (`UPLOAD_WORKERS`), no máximo duas com
+  arquivos acima de 64 MB (`MAX_BIG_UPLOADS`, `pick_upload`): com só duas, dois jogos grandes
+  seguravam um `.srm` por horas; um envio e uma
   operação nunca mexem no mesmo caminho ao mesmo tempo. Antes, um envio de 25 GB segurou renomear
   e apagar por horas.
 - Antes de culpar o app por envio lento, olhar a rede inteira (`Get-NetAdapterStatistics`): em

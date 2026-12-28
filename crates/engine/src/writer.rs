@@ -55,7 +55,14 @@ const CHUNK: usize = 128 * 320 * 1024;
 
 /// Arquivos subindo ao mesmo tempo. Renomear e apagar têm uma thread só para eles e não esperam
 /// os envios.
-const UPLOAD_WORKERS: usize = 2;
+const UPLOAD_WORKERS: usize = 3;
+
+/// No máximo tantos arquivos grandes sobem juntos: sempre sobra uma vaga para os pequenos (um
+/// `.srm` novo não espera horas atrás de um jogo de vários GB).
+const MAX_BIG_UPLOADS: usize = 2;
+
+/// Até este tamanho o arquivo é "pequeno" e passa na frente.
+const SMALL_MAX: u64 = 64 << 20;
 
 /// Espaço livre de cada conta é perguntado de novo depois disto.
 const QUOTA_TTL: Duration = Duration::from_secs(60);
@@ -78,8 +85,8 @@ struct State {
     running: Option<Running>,
     /// Caminhos que mudaram no disco: chave sem maiúsculas → (caminho, não antes de).
     dirty: HashMap<String, (String, Instant)>,
-    /// Arquivos subindo agora (um por thread de envio).
-    uploading: Vec<String>,
+    /// Arquivos subindo agora (um por thread de envio) e se cada um é grande.
+    uploading: Vec<(String, bool)>,
     /// Renomear/apagar sendo feito agora.
     current_op: Option<String>,
     /// As exclusões pendentes na última procura por movimentos sem aviso: procura de novo
@@ -93,6 +100,34 @@ struct State {
     generation: u64,
     /// Pausado pela bandeja: as mudanças se acumulam e nada vai para a nuvem.
     paused: bool,
+}
+
+/// Um arquivo da fila pronto para subir.
+struct Ready {
+    key: String,
+    path: String,
+    not_before: Instant,
+    big: bool,
+}
+
+/// Qual arquivo sobe agora: os pequenos primeiro, do mais antigo para o mais novo; um grande só
+/// se houver vaga para grandes (sempre sobra uma thread para os pequenos).
+fn pick_upload(ready: &[&Ready], big_running: usize) -> Option<usize> {
+    let oldest = |big: bool| {
+        ready
+            .iter()
+            .enumerate()
+            .filter(|(_, ready)| ready.big == big)
+            .min_by_key(|(_, ready)| ready.not_before)
+            .map(|(index, _)| index)
+    };
+    oldest(false).or_else(|| {
+        if big_running < MAX_BIG_UPLOADS {
+            oldest(true)
+        } else {
+            None
+        }
+    })
 }
 
 /// O que cada thread da escrita atende.
@@ -539,7 +574,7 @@ impl WriteService {
             current: state
                 .current_op
                 .clone()
-                .or_else(|| state.uploading.first().cloned()),
+                .or_else(|| state.uploading.first().map(|(path, _)| path.clone())),
             held,
             problems: state.problems.iter().cloned().collect(),
         }
@@ -679,26 +714,65 @@ impl WriteService {
             .into_iter()
             .flat_map(|op| std::iter::once(op.path).chain(op.target))
             .collect();
-        let next = {
-            let mut state = self.state.lock().expect("lock");
+        let candidates: Vec<(String, String, Instant)> = {
+            let state = self.state.lock().expect("lock");
             let now = Instant::now();
-            let ready = state
+            state
                 .dirty
                 .iter()
                 .filter(|(_, (_, not_before))| *not_before <= now)
                 .filter(|(_, (path, _))| {
-                    !state.uploading.iter().any(|busy| key(busy) == key(path))
+                    !state
+                        .uploading
+                        .iter()
+                        .any(|(busy, _)| key(busy) == key(path))
                         && !pending_ops.iter().any(|op| is_within(path, op))
                 })
-                .min_by_key(|(_, (_, not_before))| *not_before)
-                .map(|(key, _)| key.clone());
-            let next = ready.and_then(|key| state.dirty.remove(&key));
-            if let Some((path, _)) = &next {
-                state.uploading.push(path.clone());
-            }
-            next
+                .map(|(key, (path, not_before))| (key.clone(), path.clone(), *not_before))
+                .collect()
         };
-        let Some((path, _)) = next else {
+        if candidates.is_empty() {
+            return false;
+        }
+        // O tamanho vem do disco, fora da trava.
+        let ready: Vec<Ready> = candidates
+            .into_iter()
+            .map(|(key, path, not_before)| {
+                let big = running
+                    .handle
+                    .inspect(&path)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|item| !item.is_folder && item.size > SMALL_MAX);
+                Ready {
+                    key,
+                    path,
+                    not_before,
+                    big,
+                }
+            })
+            .collect();
+        let next = {
+            let mut state = self.state.lock().expect("lock");
+            let big_running = state.uploading.iter().filter(|(_, big)| *big).count();
+            let ready: Vec<&Ready> = ready
+                .iter()
+                .filter(|ready| {
+                    state.dirty.contains_key(&ready.key)
+                        && !state
+                            .uploading
+                            .iter()
+                            .any(|(busy, _)| key(busy) == ready.key)
+                })
+                .collect();
+            let chosen = pick_upload(&ready, big_running).map(|index| ready[index]);
+            chosen.and_then(|chosen| {
+                state.dirty.remove(&chosen.key)?;
+                state.uploading.push((chosen.path.clone(), chosen.big));
+                Some(chosen.path.clone())
+            })
+        };
+        let Some(path) = next else {
             return false;
         };
         self.publish();
@@ -707,7 +781,7 @@ impl WriteService {
             .lock()
             .expect("lock")
             .uploading
-            .retain(|busy| busy != &path);
+            .retain(|(busy, _)| busy != &path);
         match result {
             Ok(()) => self.solved(&path),
             Err(Failure::InUse) => self.retry_path(&path, BUSY_WAIT),
@@ -1585,7 +1659,14 @@ impl WriteService {
         }
         // Renomear antes de apagar; exclusões da pasta mais de fora para a mais de dentro. Uma
         // operação que envolve um arquivo subindo agora espera o envio terminar.
-        let uploading = self.state.lock().expect("lock").uploading.clone();
+        let uploading: Vec<String> = self
+            .state
+            .lock()
+            .expect("lock")
+            .uploading
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect();
         let Some(op) = ready
             .iter()
             // Apagar só depois de todo renomear pendente: um item movido para fora de uma pasta
@@ -1906,5 +1987,27 @@ mod tests {
             }),
             Failure::Retry(_)
         ));
+    }
+
+    #[test]
+    fn small_files_go_first_and_big_ones_never_take_every_thread() {
+        let now = Instant::now();
+        let file = |name: &str, age: u64, big: bool| Ready {
+            key: name.into(),
+            path: name.into(),
+            not_before: now - Duration::from_secs(age),
+            big,
+        };
+        let jogo = file("jogo.nsp", 60, true);
+        let outro = file("outro.zip", 30, true);
+        let save = file("save.srm", 1, false);
+
+        // O save chegou por último, mas é pequeno: passa na frente.
+        assert_eq!(pick_upload(&[&jogo, &outro, &save], 0), Some(2));
+        // Sem pequenos, o grande mais antigo, enquanto houver vaga para grandes.
+        assert_eq!(pick_upload(&[&jogo, &outro], 1), Some(0));
+        // Com os grandes no limite, a thread livre fica para os pequenos.
+        assert_eq!(pick_upload(&[&jogo, &outro], MAX_BIG_UPLOADS), None);
+        assert_eq!(pick_upload(&[&jogo, &save], MAX_BIG_UPLOADS), Some(1));
     }
 }

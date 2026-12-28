@@ -361,7 +361,8 @@ deixou de ser ignorado só sobe na próxima abertura ou se mudar.
 arquivo convertido passa a ter a data do envio. Também é por isso que `reclaim_file` não reconhece
 arquivos depois de A3.
 
-**M8. Arquivos pequenos esperam atrás de envios grandes.** As duas threads de envio pegam o que
+**M8. Arquivos pequenos esperam atrás de envios grandes.** _(Corrigido em 28/12: três threads de
+envio, no máximo duas com arquivos acima de 64 MB, e os pequenos passam na frente.)_ As duas threads de envio pegam o que
 estiver pronto há mais tempo; com dois arquivos de vários GB subindo, um `.srm` novo ou um arquivo
 de teste de poucos bytes espera horas. Achado ao testar a etapa 1. Correção: reservar uma das
 threads para arquivos pequenos (até algumas dezenas de MB), ou ordenar a fila por tamanho.
@@ -485,9 +486,9 @@ você" na interface, com as opções (renomear, manter os dois, desfazer). Isso 
 
 1. **Correções pontuais, sem reestruturar** _(feita em 28/12)_: guarda `in_sync` no cache (C2),
    itens sem caminho contam como desconhecidos (A4), adoção de movimentos antes da passada da nuvem
-   na abertura (A1), renomear recusado fica na fila (A2), texto do log. Falta testar A1 no Windows
-   com um movimento real feito com o app fechado. Ficou de fora M8 (arquivos pequenos atrás de
-   envios grandes), achado durante os testes.
+   na abertura (A1), renomear recusado fica na fila (A2), texto do log. A1 testado no Windows movendo
+   um arquivo com o app fechado. M8 (arquivos pequenos atrás de envios grandes), achado nos
+   testes, também foi corrigido.
 2. **Registro do estado sincronizado** e hash local, preenchidos aos poucos (cada envio,
    download completo e religar grava a linha). C1, A3, A5 e M7 se resolvem com ele.
 3. **Planejador puro com testes de tabela** cobrindo a matriz da seção 4; o `writer.rs` é dividido.

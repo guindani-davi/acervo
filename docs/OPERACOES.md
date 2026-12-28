@@ -13,7 +13,9 @@ Microsoft promete. Os nomes entre crases apontam para o código.
   novo (`mount::windows::refresh`).
 - **A escrita** (`engine::writer`) tem duas filas, cada uma com as suas threads:
   - a fila de **arquivos** (criados ou alterados no PC), vinda do que o Windows avisa que mudou e de
-    uma varredura do disco ao abrir o app. Dois arquivos sobem ao mesmo tempo;
+    uma varredura do disco ao abrir o app. Até três arquivos sobem ao mesmo tempo, no máximo dois
+    deles acima de 64 MB: arquivos pequenos (saves, por exemplo) passam na frente e nunca esperam
+    um jogo de vários GB terminar;
   - a fila de **operações** (renomear/mover e apagar), gravada no índice no momento em que o Windows
     pergunta "posso?" ao app. Ela tem uma thread só para ela e não espera os envios, a não ser que
     a operação envolva um arquivo que está subindo naquele momento.
