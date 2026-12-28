@@ -20,6 +20,14 @@ use crate::index::{Index, key};
 /// Quanto tempo um link de download é reaproveitado (a Microsoft dá cerca de uma hora).
 const LINK_TTL: Duration = Duration::from_secs(30 * 60);
 
+/// Acima disto (o arquivo inteiro ao fixar, por exemplo), o trecho vem em várias conexões: o
+/// OneDrive limita a velocidade de cada uma. A leitura antecipada nunca passa disto.
+const PARALLEL_FROM: u64 = 64 << 20;
+/// Pedaço de cada conexão e quantas ao mesmo tempo. Os pedaços chegam fora de ordem e são
+/// entregues em ordem, então ficam na memória no máximo `STREAMS + 1` pedaços.
+const SEGMENT: u64 = 16 << 20;
+const STREAMS: usize = 4;
+
 /// Prefixos da identidade de arquivo guardada no placeholder. A `f2` também guarda a versão da
 /// nuvem (data de alteração) em que o placeholder foi criado, para a escrita perceber quando o
 /// arquivo mudou nos dois lados. Placeholders antigos (`f1`) continuam valendo.
@@ -80,6 +88,13 @@ pub fn same_item(a: &[u8], b: &[u8]) -> bool {
 
 /// Recebe cada pedaço baixado e o total recebido até ali.
 type OnBytes<'a> = dyn FnMut(&[u8], u64) -> Result<(), BackendError> + 'a;
+
+/// Por que um download em várias conexões parou.
+enum Parallel {
+    /// O link venceu: pedir outro e recomeçar.
+    Expired,
+    Failed(BackendError),
+}
 
 struct Link {
     url: Url,
@@ -175,6 +190,53 @@ impl LibraryBackend {
         Ok((url, size))
     }
 
+    /// O trecho em pedaços de [`SEGMENT`], [`STREAMS`] de cada vez, entregues em ordem. Devolve
+    /// quantos bytes entregou (menos que o pedido quando o programa fechou o arquivo).
+    async fn download_parallel(
+        &self,
+        url: &Url,
+        request: &ReadRequest,
+        on_bytes: &mut OnBytes<'_>,
+    ) -> Result<u64, Parallel> {
+        use futures::StreamExt;
+        let graph = self.accounts.graph();
+        let range = request.range.clone();
+        let pieces = (range.start..range.end)
+            .step_by(SEGMENT as usize)
+            .map(|start| start..(start + SEGMENT).min(range.end));
+        let mut stream = futures::stream::iter(pieces)
+            .map(|piece| async move {
+                let wanted = piece.end - piece.start;
+                let response = match graph.download_range(url, piece).await {
+                    Ok(response) => response,
+                    Err(GraphError::DownloadExpired) => return Err(Parallel::Expired),
+                    Err(error) => return Err(Parallel::Failed(graph_error(error))),
+                };
+                let body = response
+                    .bytes()
+                    .await
+                    .map_err(|error| Parallel::Failed(BackendError::Network(error.to_string())))?;
+                if (body.len() as u64) < wanted {
+                    return Err(Parallel::Failed(BackendError::Network(
+                        "a conexão caiu no meio do download".into(),
+                    )));
+                }
+                Ok(body.slice(..wanted as usize))
+            })
+            .buffered(STREAMS);
+        let mut received = 0u64;
+        while let Some(piece) = stream.next().await {
+            let piece = piece?;
+            received += piece.len() as u64;
+            match on_bytes(&piece, received) {
+                // O programa fechou o arquivo: o resto não interessa mais.
+                Err(BackendError::Cancelled) => return Ok(received - piece.len() as u64),
+                other => other.map_err(Parallel::Failed)?,
+            }
+        }
+        Ok(received)
+    }
+
     async fn download(
         &self,
         account: &str,
@@ -193,6 +255,36 @@ impl LibraryBackend {
             if size != request.file_size {
                 // O arquivo mudou desde que o placeholder foi criado.
                 return Err(BackendError::Changed);
+            }
+            if expected > PARALLEL_FROM {
+                match self.download_parallel(&url, request, on_bytes).await {
+                    Err(Parallel::Expired) if attempt == 0 => continue,
+                    Err(Parallel::Expired) => break,
+                    Err(Parallel::Failed(error)) => return Err(error),
+                    Ok(received) => {
+                        let cancelled = received < expected;
+                        tracing::info!(
+                            arquivo = %request.path,
+                            processo = request.process.as_deref().unwrap_or("?"),
+                            inicio = request.range.start,
+                            bytes = received,
+                            conexoes = STREAMS,
+                            link_ms,
+                            total_ms = started.elapsed().as_millis(),
+                            "{}",
+                            if cancelled {
+                                "trecho interrompido (arquivo fechado)"
+                            } else {
+                                "trecho baixado"
+                            }
+                        );
+                        return if cancelled {
+                            Err(BackendError::Cancelled)
+                        } else {
+                            Ok(())
+                        };
+                    }
+                }
             }
             let mut response = match self
                 .accounts
@@ -696,6 +788,43 @@ mod tests {
             .unwrap();
 
         assert!(matches!(result, Err(BackendError::Network(_))));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn large_ranges_come_in_parallel_pieces_delivered_in_order() {
+        let h = harness().await;
+        let size = PARALLEL_FROM + 1024;
+        h.mock_link("b3", size, "/dl/b3").await;
+        let mut start = 0;
+        let mut value = 1u8;
+        while start < size {
+            let end = (start + SEGMENT).min(size);
+            Mock::given(method("GET"))
+                .and(path("/dl/b3"))
+                .and(header(
+                    "range",
+                    format!("bytes={start}-{}", end - 1).as_str(),
+                ))
+                .respond_with(
+                    ResponseTemplate::new(206).set_body_bytes(vec![value; (end - start) as usize]),
+                )
+                .expect(1)
+                .mount(&h.server)
+                .await;
+            start = end;
+            value += 1;
+        }
+
+        let (result, data) = h
+            .read(request(encode_blob("B", "b3", None), size, 0..size))
+            .await;
+
+        result.unwrap();
+        assert_eq!(data.len() as u64, size);
+        assert_eq!(data[0], 1);
+        assert_eq!(data[SEGMENT as usize], 2);
+        assert_eq!(data[(size - 1) as usize], 5);
+        assert!(data.windows(2).all(|pair| pair[1] >= pair[0]));
     }
 
     #[tokio::test(flavor = "multi_thread")]

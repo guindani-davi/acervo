@@ -49,8 +49,13 @@ const RETRY_MAX_SECS: i64 = 3600;
 /// Arquivo em uso: tenta de novo depois disto.
 const BUSY_WAIT: Duration = Duration::from_secs(10);
 
-/// Bloco de upload: múltiplo de 320 KiB, como o OneDrive exige.
-const CHUNK: usize = 32 * 320 * 1024;
+/// Bloco de upload: múltiplo de 320 KiB, como o OneDrive exige (no máximo 60 MiB). Blocos
+/// grandes gastam menos idas e voltas; cada envio em andamento guarda um bloco na memória.
+const CHUNK: usize = 128 * 320 * 1024;
+
+/// Arquivos subindo ao mesmo tempo. Renomear e apagar têm uma thread só para eles e não esperam
+/// os envios.
+const UPLOAD_WORKERS: usize = 2;
 
 /// Espaço livre de cada conta é perguntado de novo depois disto.
 const QUOTA_TTL: Duration = Duration::from_secs(60);
@@ -73,7 +78,13 @@ struct State {
     running: Option<Running>,
     /// Caminhos que mudaram no disco: chave sem maiúsculas → (caminho, não antes de).
     dirty: HashMap<String, (String, Instant)>,
-    current: Option<String>,
+    /// Arquivos subindo agora (um por thread de envio).
+    uploading: Vec<String>,
+    /// Renomear/apagar sendo feito agora.
+    current_op: Option<String>,
+    /// As exclusões pendentes na última procura por movimentos sem aviso: procura de novo
+    /// quando muda.
+    move_scan_for: Option<Vec<i64>>,
     problems: VecDeque<WriteProblem>,
     quotas: HashMap<String, (u64, Instant)>,
     /// O índice mudou por causa da escrita: avisar as telas quando a fila esvaziar.
@@ -82,6 +93,15 @@ struct State {
     generation: u64,
     /// Pausado pela bandeja: as mudanças se acumulam e nada vai para a nuvem.
     paused: bool,
+}
+
+/// O que cada thread da escrita atende.
+#[derive(Clone, Copy)]
+enum Lane {
+    /// Renomear/mover e apagar.
+    Ops,
+    /// Arquivos novos e alterados.
+    Files,
 }
 
 #[derive(Clone)]
@@ -313,11 +333,17 @@ impl WriteService {
         };
         let service = self.clone();
         let _ = std::thread::Builder::new()
-            .name("acervo-escrita".into())
+            .name("acervo-operacoes".into())
             .spawn(move || {
                 service.initial_scan(generation);
-                service.run(generation);
+                service.run(generation, Lane::Ops);
             });
+        for worker in 0..UPLOAD_WORKERS {
+            let service = self.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("acervo-envio-{worker}"))
+                .spawn(move || service.run(generation, Lane::Files));
+        }
         self.publish();
     }
 
@@ -503,7 +529,10 @@ impl WriteService {
         WriteStatus {
             active: state.running.is_some(),
             pending: (state.dirty.len() + ops.iter().filter(|op| !op.held).count()) as u64,
-            current: state.current.clone(),
+            current: state
+                .current_op
+                .clone()
+                .or_else(|| state.uploading.first().cloned()),
             held,
             problems: state.problems.iter().cloned().collect(),
         }
@@ -586,6 +615,7 @@ impl WriteService {
             return;
         };
         self.reclaim_folders(&running);
+        self.adopt_unseen_moves(&running);
         let found = local_changes(running.handle.as_ref(), &self.ignore_list());
         if !found.is_empty() {
             tracing::info!(
@@ -603,13 +633,17 @@ impl WriteService {
         self.publish();
     }
 
-    fn run(&self, generation: u64) {
+    fn run(&self, generation: u64, lane: Lane) {
         loop {
             let Some(running) = self.running(generation) else {
                 return;
             };
             let paused = self.state.lock().expect("lock").paused;
-            let worked = !paused && self.tick(&running);
+            let worked = !paused
+                && match lane {
+                    Lane::Ops => self.tick_ops(&running),
+                    Lane::Files => self.tick_files(&running),
+                };
             if worked {
                 continue;
             }
@@ -628,11 +662,18 @@ impl WriteService {
         }
     }
 
-    /// Atende uma coisa da fila. Devolve se havia algo pronto.
-    fn tick(&self, running: &Running) -> bool {
-        if self.tick_ops(running) {
-            return true;
-        }
+    /// Envia um arquivo da fila. Devolve se havia algo pronto.
+    ///
+    /// Um caminho que outra thread está enviando, ou que está dentro de um renomear/apagar
+    /// pendente, espera: a operação decide o destino dele primeiro.
+    fn tick_files(&self, running: &Running) -> bool {
+        let pending_ops: Vec<String> = self
+            .index
+            .ops()
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|op| std::iter::once(op.path).chain(op.target))
+            .collect();
         let next = {
             let mut state = self.state.lock().expect("lock");
             let now = Instant::now();
@@ -640,11 +681,15 @@ impl WriteService {
                 .dirty
                 .iter()
                 .filter(|(_, (_, not_before))| *not_before <= now)
+                .filter(|(_, (path, _))| {
+                    !state.uploading.iter().any(|busy| key(busy) == key(path))
+                        && !pending_ops.iter().any(|op| is_within(path, op))
+                })
                 .min_by_key(|(_, (_, not_before))| *not_before)
                 .map(|(key, _)| key.clone());
             let next = ready.and_then(|key| state.dirty.remove(&key));
             if let Some((path, _)) = &next {
-                state.current = Some(path.clone());
+                state.uploading.push(path.clone());
             }
             next
         };
@@ -653,7 +698,11 @@ impl WriteService {
         };
         self.publish();
         let result = self.sync_path(running, &path);
-        self.state.lock().expect("lock").current = None;
+        self.state
+            .lock()
+            .expect("lock")
+            .uploading
+            .retain(|busy| busy != &path);
         match result {
             Ok(()) => self.solved(&path),
             Err(Failure::InUse) => self.retry_path(&path, BUSY_WAIT),
@@ -780,6 +829,128 @@ impl WriteService {
             arquivos = files,
             "pastas religadas ao Acervo"
         );
+    }
+
+    /// Placeholders de arquivo fora do caminho que o índice conhece para o item deles: foram
+    /// movidos ou renomeados sem o Windows avisar (com o app fechado ou desconectado). Cada um
+    /// vira um renomear na nuvem, e as exclusões pendentes do mesmo item caem. Sem isso, apagar
+    /// o "duplicado" que volta no lugar antigo apagaria o item da nuvem do arquivo movido.
+    fn adopt_unseen_moves(&self, running: &Running) {
+        let ignore = self.ignore_list();
+        let mut pending = vec![String::new()];
+        let mut adopted = 0;
+        while let Some(dir) = pending.pop() {
+            let Ok(children) = running.handle.scan(&dir) else {
+                continue;
+            };
+            for child in children {
+                let path = join(&dir, &child.name);
+                if ignore.is_ignored(&path) {
+                    continue;
+                }
+                if child.is_folder {
+                    pending.push(path);
+                    continue;
+                }
+                match self.adopt_move(running, &path, &child) {
+                    Ok(true) => adopted += 1,
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(caminho = %path, erro = %error.message(), "movimento não anotado")
+                    }
+                }
+            }
+        }
+        if adopted > 0 {
+            tracing::info!(
+                arquivos = adopted,
+                "movimentos sem aviso do Windows anotados para a nuvem"
+            );
+            self.wake.notify_all();
+            self.publish();
+        }
+    }
+
+    /// Um placeholder cujo item o índice conhece em outro caminho: anota o renomear na nuvem
+    /// (do caminho do índice para este), tira o duplicado que o Windows tenha recriado no lugar
+    /// antigo e descarta as exclusões do mesmo item. Devolve se era um movimento.
+    fn adopt_move(
+        &self,
+        running: &Running,
+        path: &str,
+        local: &LocalItem,
+    ) -> Result<bool, Failure> {
+        let Some(state) = &local.placeholder else {
+            return Ok(false);
+        };
+        let Some((account_id, item_id, _)) = decode_blob_full(&state.blob) else {
+            return Ok(false);
+        };
+        let Some(known) = self
+            .index
+            .item(&account_id, &item_id)
+            .map_err(Failure::from)?
+        else {
+            return Ok(false);
+        };
+        if known.is_folder || key(&known.path) == key(path) {
+            return Ok(false);
+        }
+        let ops = self.index.ops().map_err(Failure::from)?;
+        let same_item = |op: &WriteOp| {
+            op.account_id.as_deref() == Some(account_id.as_str())
+                && op.item_id.as_deref() == Some(item_id.as_str())
+        };
+        if ops.iter().any(|op| {
+            op.kind == WriteOpKind::Rename
+                && (same_item(op)
+                    || op
+                        .target
+                        .as_deref()
+                        .is_some_and(|target| key(target) == key(path)))
+        }) {
+            // Já anotado (pelo aviso do Windows ou numa passada anterior).
+            return Ok(false);
+        }
+        // Outro item da nuvem já ocupa o caminho novo: não dá para mover para lá.
+        let taken = self.index.items_at(path).map_err(Failure::from)?;
+        if !taken.is_empty() {
+            tracing::warn!(de = %known.path, para = path, "movimento sem aviso para um nome já usado; ignorado");
+            return Ok(false);
+        }
+        // O lugar antigo: vazio, ou o mesmo item recriado pelo Windows a partir do índice.
+        if let Some(old) = running.handle.inspect(&known.path)? {
+            let duplicate = old.placeholder.as_ref().is_some_and(|old_state| {
+                old_state.in_sync
+                    && decode_blob(&old_state.blob).as_ref()
+                        == Some(&(account_id.clone(), item_id.clone()))
+            });
+            if !duplicate {
+                tracing::warn!(de = %known.path, para = path, "o lugar antigo tem outro arquivo; movimento ignorado");
+                return Ok(false);
+            }
+            crate::local::LocalFs::remove(running.handle.as_ref(), &known.path)?;
+        }
+        for op in ops.iter().filter(|op| {
+            op.kind == WriteOpKind::Delete
+                && (same_item(op)
+                    || (op.item_id.is_none() && !op.is_folder && key(&op.path) == key(&known.path)))
+        }) {
+            self.index.finish_op(op.id).map_err(Failure::from)?;
+        }
+        self.index
+            .push_op(&NewWriteOp {
+                kind: WriteOpKind::Rename,
+                path: &known.path,
+                target: Some(path),
+                is_folder: false,
+                account_id: Some(&account_id),
+                item_id: Some(&item_id),
+                at: now_unix(),
+            })
+            .map_err(Failure::from)?;
+        tracing::info!(de = %known.path, para = path, "movido sem aviso do Windows; anotado para a nuvem");
+        Ok(true)
     }
 
     /// Arquivo comum igual ao item da nuvem no mesmo caminho (mesmo tamanho e mesma data, como
@@ -967,6 +1138,9 @@ impl WriteService {
     }
 
     fn upload_changed(&self, running: &Running, path: &str, local: &LocalItem) -> Outcome {
+        if self.adopt_move(running, path, local)? {
+            return Ok(());
+        }
         let state = local.placeholder.as_ref().expect("placeholder");
         let Some((account_id, item_id, base)) = decode_blob_full(&state.blob) else {
             return Ok(());
@@ -1337,9 +1511,39 @@ impl WriteService {
 
     /// Atende a próxima operação guardada que estiver pronta. Devolve se havia alguma.
     fn tick_ops(&self, running: &Running) -> bool {
-        let Ok(ops) = self.index.ops() else {
+        let Ok(mut ops) = self.index.ops() else {
             return false;
         };
+        // Exclusões novas: antes de apagar algo na nuvem, confere se o item não foi só movido
+        // sem aviso (o arquivo continua no disco em outro lugar).
+        let deletes_now: Vec<i64> = ops
+            .iter()
+            .filter(|op| op.kind == WriteOpKind::Delete)
+            .map(|op| op.id)
+            .collect();
+        let scan = {
+            let mut state = self.state.lock().expect("lock");
+            let changed =
+                !deletes_now.is_empty() && state.move_scan_for.as_ref() != Some(&deletes_now);
+            if changed {
+                state.move_scan_for = Some(deletes_now);
+            }
+            changed
+        };
+        if scan {
+            self.adopt_unseen_moves(running);
+            ops = match self.index.ops() {
+                Ok(ops) => ops,
+                Err(_) => return false,
+            };
+            let ids = ops
+                .iter()
+                .filter(|op| op.kind == WriteOpKind::Delete)
+                .map(|op| op.id)
+                .collect();
+            self.state.lock().expect("lock").move_scan_for = Some(ids);
+        }
+        let renames_pending = ops.iter().any(|op| op.kind == WriteOpKind::Rename);
         let now = now_unix();
         let ready: Vec<&WriteOp> = ops
             .iter()
@@ -1374,9 +1578,23 @@ impl WriteService {
                 return true;
             }
         }
-        // Renomear antes de apagar; exclusões da pasta mais de fora para a mais de dentro.
-        let op = ready
+        // Renomear antes de apagar; exclusões da pasta mais de fora para a mais de dentro. Uma
+        // operação que envolve um arquivo subindo agora espera o envio terminar.
+        let uploading = self.state.lock().expect("lock").uploading.clone();
+        let Some(op) = ready
             .iter()
+            // Apagar só depois de todo renomear pendente: um item movido para fora de uma pasta
+            // apagada precisa sair dela na nuvem antes.
+            .filter(|op| op.kind == WriteOpKind::Rename || !renames_pending)
+            .filter(|op| {
+                !uploading.iter().any(|busy| {
+                    is_within(busy, &op.path)
+                        || op
+                            .target
+                            .as_deref()
+                            .is_some_and(|target| is_within(busy, target))
+                })
+            })
             .min_by_key(|op| {
                 (
                     op.kind == WriteOpKind::Delete,
@@ -1385,15 +1603,17 @@ impl WriteService {
                 )
             })
             .copied()
-            .expect("lista não vazia");
+        else {
+            return false;
+        };
         let label = op.target.clone().unwrap_or_else(|| op.path.clone());
-        self.state.lock().expect("lock").current = Some(label.clone());
+        self.state.lock().expect("lock").current_op = Some(label.clone());
         self.publish();
         let result = match op.kind {
             WriteOpKind::Rename => self.apply_rename(running, op),
             WriteOpKind::Delete => self.apply_delete(running, op),
         };
-        self.state.lock().expect("lock").current = None;
+        self.state.lock().expect("lock").current_op = None;
         match result {
             Ok(()) => {
                 let _ = self.index.finish_op(op.id);
@@ -1535,6 +1755,17 @@ impl WriteService {
             return Ok(());
         }
         for (account_id, item_id) in self.op_items(op) {
+            // Item que o índice não conhece mais: já saiu do Acervo na nuvem (apagado ou movido
+            // para fora pelo site). Apagar pelo ID mexeria em algo fora do Acervo.
+            if self
+                .index
+                .item(&account_id, &item_id)
+                .map_err(Failure::from)?
+                .is_none()
+            {
+                tracing::info!(caminho = %op.path, "o item não está mais no acervo; nada a apagar");
+                continue;
+            }
             self.block_on(running, async {
                 let token = self.token(&account_id).await?;
                 Ok::<_, Failure>(self.accounts.graph().delete_item(&token, &item_id).await?)

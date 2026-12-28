@@ -132,6 +132,18 @@ mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam
   como comuns. Registrar de novo exige reconhecer a pasta (`index.meta("mount_path")`) e religar
   pastas e arquivos (`WriteService::reclaim_folders`) antes de o Windows listar, ou a população
   esbarra em "arquivo já existente" e a escrita reenviaria tudo como conflito.
+- Com o app fechado (ou desconectado, como durante uma atualização), o Windows renomeia, move e
+  apaga placeholders sem chamar os callbacks. Um placeholder movido assim continua apontando para
+  o item no caminho antigo, e o Windows recria o "duplicado" no lugar antigo a partir do índice:
+  apagar esse duplicado apagava o item da nuvem do arquivo movido. `WriteService::adopt_unseen_moves`
+  (ao abrir e antes de apagar) transforma isso em renomear na nuvem; `apply_delete` não apaga item
+  que o índice não conhece mais. Caso real em 28/12: 61 jogos de PS2 movidos para `ps2/roms`.
+- A escrita tem uma thread de operações e duas de envio (`UPLOAD_WORKERS`); um envio e uma
+  operação nunca mexem no mesmo caminho ao mesmo tempo. Antes, um envio de 25 GB segurou renomear
+  e apagar por horas.
+- Antes de culpar o app por envio lento, olhar a rede inteira (`Get-NetAdapterStatistics`): em
+  28/12 o qBittorrent estava baixando/semeando, o cabo estava a 100 Mbps e Wi-Fi e cabo tinham
+  rota padrão com a mesma prioridade.
 - Notas de comportamento da Cloud Files API, testadas pelos autores da `cloud-filter`, estão no
   repositório `ho-229/cloud-filter-rs` (`tests/behavior/lifecycle.md` e
   `examples/cloud-mirror/DESIGN.md`).

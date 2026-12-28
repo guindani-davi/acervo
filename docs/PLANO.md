@@ -513,6 +513,11 @@ no teste:
   se tudo o que está na raiz também está no índice) e religa pastas conhecidas e arquivos iguais ao
   item da nuvem (mesmo tamanho e mesma data) antes de o Windows listar as pastas, sem reenviar
   nada. Testado no Windows: 8 pastas e 74 arquivos religados, nenhum envio.
+- **Depois da fase 5 (28/12):** movimentos feitos sem o app conectado viram renomear na nuvem
+  (identidade do placeholder × caminho no índice), exclusões não apagam item movido nem item que
+  o índice não conhece mais, renomear/apagar têm thread própria, dois envios ao mesmo tempo em
+  blocos de 40 MiB, "fixar" baixa em 4 conexões de 16 MiB e o log anterior fica em
+  `acervo.log.1`. O comportamento de cada operação está em `docs/OPERACOES.md`.
 - **Unslop:** cores das contas (primary, secondary, accent, info) iguais em marcadores, barra do
   acervo e cards; opção escolhida visível nos seletores em grupo; Início com a pasta no cabeçalho,
   resumo do acervo numa linha e "Restaurar" como ação principal das exclusões; Explorar com o

@@ -3,7 +3,8 @@
 Várias contas pessoais do OneDrive numa pasta só. Cada conta tem uma pasta `Acervo/` na raiz, e o
 app junta todas elas em `%USERPROFILE%\Acervo`, com arquivos baixados sob demanda.
 
-O plano completo está em [docs/PLANO.md](docs/PLANO.md).
+O plano completo está em [docs/PLANO.md](docs/PLANO.md). O que acontece em cada operação na pasta (criar, mover, apagar, com o
+app aberto ou fechado, e o que vem da nuvem) está em [docs/OPERACOES.md](docs/OPERACOES.md).
 
 ## Situação
 

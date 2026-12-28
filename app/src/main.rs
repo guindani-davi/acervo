@@ -15,13 +15,17 @@ use engine::paths::AppPaths;
 use tauri::{Manager, RunEvent};
 
 /// Log no terminal e em `%LOCALAPPDATA%\Acervo\data\acervo.log` (o app não tem console em
-/// release). O arquivo recomeça a cada abertura, para não crescer sem limite.
+/// release). O arquivo recomeça a cada abertura, para não crescer sem limite; o anterior fica em
+/// `acervo.log.1`.
 fn init_logging(paths: &AppPaths) {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "info,acervo=debug,engine=debug,graph=debug,mount=debug".into());
+    // O log da sessão anterior fica em `acervo.log.1`, para o que aconteceu antes de reabrir
+    // (uma atualização, o Windows reiniciando) não se perder.
+    let _ = std::fs::rename(paths.log_file(), paths.log_file().with_extension("log.1"));
     let file = std::fs::create_dir_all(&paths.data_dir)
         .and_then(|()| std::fs::File::create(paths.log_file()))
         .ok();
