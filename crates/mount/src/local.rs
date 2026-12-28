@@ -342,6 +342,13 @@ pub(crate) fn dehydrate(path: &Path) -> Result<u64, MountError> {
     if before.pin == Pin::Pinned {
         return Err(MountError::Windows("arquivo fixado".into()));
     }
+    // Alterado no computador e ainda não enviado: liberar jogaria fora a única cópia. O Windows
+    // também recusa, mas o app não depende disso.
+    if !before.in_sync {
+        return Err(MountError::Windows(
+            "alterado no computador e ainda não enviado".into(),
+        ));
+    }
     let mut handle = open_exclusive(path)?;
     handle
         .update(UpdateOptions::default().dehydrate(), None)

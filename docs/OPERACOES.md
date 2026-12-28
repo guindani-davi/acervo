@@ -32,6 +32,7 @@ Microsoft promete. Os nomes entre crases apontam para o código.
 | Altera um arquivo que veio da nuvem | Só sobe se estiver inteiro no PC. Se a nuvem não mudou desde o download, substitui o mesmo item (a versão anterior fica no histórico do OneDrive). Se mudou dos dois lados, a versão do PC sobe como "nome (conflito PC).ext" e nada é sobrescrito |
 | Renomeia ou move dentro do Acervo | O Windows pergunta ao app, que anota e deixa fazer. Na vez da operação, o app confere que o destino existe e a origem sumiu e só então renomeia/move na nuvem, na mesma conta (cria as pastas de destino nessa conta se faltarem). Nada é reenviado |
 | Renomeia para um nome que outra conta já usa | Recusado ("já existe ... no acervo") |
+| Renomeia para um nome que a nuvem já tem e o índice ainda não sabia | O PC fica com o nome novo e a operação continua na fila, tentando de novo, com o aviso na Atividade. Renomear de novo no PC resolve |
 | Renomeia para um nome ignorado | Recusado |
 | Move para fora do Acervo | Recusado ("copie e depois apague") |
 | Copia um arquivo de nuvem para outra pasta do Acervo | O Explorer lê o arquivo inteiro (baixa tudo) e a cópia é um arquivo comum novo, que sobe como arquivo novo: o OneDrive passa a ter os dois, ocupando o dobro |

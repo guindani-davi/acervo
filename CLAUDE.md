@@ -138,6 +138,9 @@ mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam
   apagar esse duplicado apagava o item da nuvem do arquivo movido. `WriteService::adopt_unseen_moves`
   (ao abrir e antes de apagar) transforma isso em renomear na nuvem; `apply_delete` não apaga item
   que o índice não conhece mais. Caso real em 28/12: 61 jogos de PS2 movidos para `ps2/roms`.
+- Na abertura, `WriteService::start` (religar e adotar movimentos) roda antes de
+  `apply_cloud_changes`: ao contrário, a passada da nuvem apagava do disco o arquivo movido com o
+  app fechado. O cache nunca libera placeholder fora de sincronia (`mount::local::dehydrate`).
 - A escrita tem uma thread de operações e duas de envio (`UPLOAD_WORKERS`); um envio e uma
   operação nunca mexem no mesmo caminho ao mesmo tempo. Antes, um envio de 25 GB segurou renomear
   e apagar por horas.

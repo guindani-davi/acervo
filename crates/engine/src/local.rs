@@ -241,7 +241,9 @@ pub fn cached_files(fs: &dyn LocalFs, last_download: &HashMap<String, i64>) -> V
             };
             if item.is_folder {
                 pending.push(path);
-            } else if state.on_disk > 0 {
+            } else if state.on_disk > 0 && state.in_sync {
+                // Alterado no computador e ainda não enviado não é cache: não conta e não é
+                // liberado.
                 let downloaded = last_download.get(&key(&path)).copied().unwrap_or(0);
                 files.push(CachedFile {
                     last_used: downloaded.max(item.accessed_unix.unwrap_or(0)),
@@ -622,6 +624,9 @@ mod tests {
         fs.add("jogos/a.zip", accessed);
         fs.add("jogos/b.zip", ph("b.zip", 10, "b", 0));
         fs.add("jogos/c.srm", plain("c.srm"));
+        let mut edited = ph("d.sav", 10, "d", 10);
+        edited.placeholder.as_mut().unwrap().in_sync = false;
+        fs.add("jogos/d.sav", edited);
         let downloads = HashMap::from([(key("Jogos/A.zip"), 900)]);
 
         let files = cached_files(&fs, &downloads);

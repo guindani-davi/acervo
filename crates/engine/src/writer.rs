@@ -322,15 +322,22 @@ impl WriteService {
         }
     }
 
-    /// Liga a escrita para a pasta conectada: percorre o disco atrás do que mudou com o app
-    /// fechado e começa a atender a fila.
+    /// Liga a escrita para a pasta conectada e começa a atender a fila.
+    ///
+    /// Antes de voltar, religa o que um registro desfeito deixou comum e transforma em renomear
+    /// os movimentos feitos com o app fechado: isso precisa acontecer antes da passada que aplica
+    /// as mudanças da nuvem, senão ela apaga do disco o arquivo movido (o índice não o espera
+    /// ali) e o movimento se perde. Bloqueia; chame fora das threads do runtime.
     pub fn start(self: &Arc<Self>, handle: Arc<MountHandle>, runtime: Handle) {
+        let running = Running { handle, runtime };
         let generation = {
             let mut state = self.state.lock().expect("lock");
             state.generation += 1;
-            state.running = Some(Running { handle, runtime });
+            state.running = Some(running.clone());
             state.generation
         };
+        self.reclaim_folders(&running);
+        self.adopt_unseen_moves(&running);
         let service = self.clone();
         let _ = std::thread::Builder::new()
             .name("acervo-operacoes".into())
@@ -614,8 +621,6 @@ impl WriteService {
         let Some(running) = self.running(generation) else {
             return;
         };
-        self.reclaim_folders(&running);
-        self.adopt_unseen_moves(&running);
         let found = local_changes(running.handle.as_ref(), &self.ignore_list());
         if !found.is_empty() {
             tracing::info!(
@@ -1629,6 +1634,15 @@ impl WriteService {
                 }
                 self.solved(&label);
             }
+            // A nuvem já tem esse nome: o PC ficou com o nome novo e a nuvem com o antigo. A
+            // operação fica (o nome antigo continua escondido no PC) e tenta de novo; renomear de
+            // novo no PC resolve, porque a operação seguinte move o mesmo item.
+            Err(Failure::Conflict(message)) if op.kind == WriteOpKind::Rename => {
+                let wait = (RETRY_SECS << op.attempts.min(7)).min(RETRY_MAX_SECS);
+                let message = format!("{message}; renomeie de novo no computador");
+                let _ = self.index.retry_op(op.id, &message, now_unix() + wait);
+                self.problem(&label, message);
+            }
             Err(Failure::Permanent(message) | Failure::Conflict(message)) => {
                 let _ = self.index.finish_op(op.id);
                 self.problem(&label, message);
@@ -1754,6 +1768,7 @@ impl WriteService {
             tracing::info!(caminho = %op.path, "o item continua no disco; exclusão ignorada");
             return Ok(());
         }
+        let mut deleted = 0;
         for (account_id, item_id) in self.op_items(op) {
             // Item que o índice não conhece mais: já saiu do Acervo na nuvem (apagado ou movido
             // para fora pelo site). Apagar pelo ID mexeria em algo fora do Acervo.
@@ -1773,9 +1788,12 @@ impl WriteService {
             self.index
                 .forget_item(&account_id, &item_id)
                 .map_err(Failure::from)?;
+            deleted += 1;
         }
-        self.state.lock().expect("lock").library_dirty = true;
-        tracing::info!(caminho = %op.path, "apagado na nuvem (vai para a lixeira do OneDrive)");
+        if deleted > 0 {
+            self.state.lock().expect("lock").library_dirty = true;
+            tracing::info!(caminho = %op.path, "apagado na nuvem (vai para a lixeira do OneDrive)");
+        }
         Ok(())
     }
 }

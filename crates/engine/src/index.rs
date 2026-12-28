@@ -595,10 +595,15 @@ impl Index {
     }
 
     /// Um item pelo ID.
+    /// Só itens dentro do Acervo: fora da pasta-base (delta do OneDrive inteiro, ou item movido
+    /// para fora pelo site) o item não tem caminho e conta como desconhecido.
     pub fn item(&self, account_id: &str, id: &str) -> Result<Option<IndexedItem>> {
         self.with(|conn| {
             conn.query_row(
-                &format!("SELECT {ITEM_COLUMNS} FROM items WHERE account_id = ?1 AND id = ?2"),
+                &format!(
+                    "SELECT {ITEM_COLUMNS} FROM items
+                     WHERE account_id = ?1 AND id = ?2 AND path IS NOT NULL"
+                ),
                 params![account_id, id],
                 indexed_item,
             )
@@ -1215,5 +1220,25 @@ mod tests {
         index.set_meta("mount_path", "C:\\A").unwrap();
         index.set_meta("mount_path", "C:\\B").unwrap();
         assert_eq!(index.meta("mount_path").unwrap().as_deref(), Some("C:\\B"));
+    }
+
+    #[test]
+    fn items_outside_the_base_folder_are_unknown() {
+        let index = Index::open_in_memory().unwrap();
+        index.reset_account("A", "base", DeltaScope::Drive).unwrap();
+        index
+            .apply(
+                "A",
+                &[
+                    base("base"),
+                    item("f1", "base", "dentro.zip", false),
+                    item("f2", "outra", "fora.zip", false),
+                ],
+            )
+            .unwrap();
+        index.rebuild_paths("A", "base").unwrap();
+
+        assert_eq!(index.item("A", "f1").unwrap().unwrap().path, "dentro.zip");
+        assert!(index.item("A", "f2").unwrap().is_none());
     }
 }

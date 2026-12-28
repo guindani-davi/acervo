@@ -287,10 +287,12 @@ impl Engine {
             state.backend = handle.as_ref().map(|_| backend.clone());
         }
         if let Some(handle) = handle {
+            // A escrita primeiro: ela registra os movimentos feitos com o app fechado, que a
+            // passada da nuvem precisa respeitar (`protects`).
+            self.writer.start(handle.clone(), runtime);
             // O que mudou na nuvem enquanto o app estava fechado.
             apply_cloud_changes(&handle, &backend);
-            self.cache.start(handle.clone());
-            self.writer.start(handle, runtime);
+            self.cache.start(handle);
         }
         self.observer.mount_changed(&status);
     }
