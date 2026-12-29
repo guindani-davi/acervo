@@ -1,0 +1,125 @@
+# Continuar depois de formatar o PC
+
+Guia para retomar o Acervo num Windows novo, com o Claude Code, do ponto em que o trabalho parou
+em 29/12/2026. Tudo o que importa para continuar está neste repositório: o plano (`PLANO.md`), a
+análise com o que falta (`ANALISE.md`), o comportamento de cada operação (`OPERACOES.md`) e as
+instruções e armadilhas para o Claude (`CLAUDE.md`, na raiz). O Claude não guardou nada em
+memória fora do repositório.
+
+## 1. Antes de formatar
+
+Formatar apaga `%USERPROFILE%\Acervo` e os dados do app. O que está na nuvem não é afetado; o que
+existe só neste PC se perde.
+
+- [ ] **Commits no GitHub.** `git status` sem nada pendente e `git log origin/<branch>..HEAD` vazio
+      (a branch de trabalho é `claude/epic-feynman-icr459`, que também é a padrão no GitHub).
+- [ ] **Nada esperando para subir.** Com o app aberto, `acervo-cli fila` deve responder "Nada
+      esperando para ir à nuvem." (conferido em 29/12). Assim os saves (`.srm`) e o que mais foi
+      criado no Acervo já estão na nuvem.
+- [ ] **Arquivos ignorados (só locais).** Em 29/12 havia um:
+      `Jogos\switch\roms\pokemon brilliant diamond\...(4.29 GB).nsp`, o `.nsp` descomprimido
+      para o Eden. Ele se refaz a partir do `.nsz` que está na nuvem; não precisa de backup.
+- [ ] **Pastas vazias criadas no PC.** `Jogos\switch 2\emuladores` e `Jogos\ps4\roms` estavam
+      vazias e não existem na nuvem (pasta vazia só sobe com o primeiro arquivo). Recriar depois
+      se fizer falta.
+- [ ] **Opcional:** copiar `%APPDATA%\Acervo\config\config.toml` para fora do PC. Não tem segredo
+      (os tokens ficam no Gerenciador de Credenciais e se perdem; é só entrar de novo nas contas),
+      mas guarda a lista de contas, a pasta-base de cada uma, o limite do cache e os ignorados.
+
+Não precisa desinstalar o app antes: a formatação leva tudo junto e a nuvem fica como está.
+
+## 2. Depois de formatar: ambiente
+
+1. **Git** e **GitHub CLI** (`winget install Git.Git GitHub.cli`), e `gh auth login`.
+2. **Visual Studio Build Tools com C++** (o Rust no Windows precisa do linker MSVC):
+
+   ```powershell
+   winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+   ```
+
+3. **Rust** pelo [rustup](https://rustup.rs) (toolchain stable MSVC, o padrão).
+4. **Node 24** (`winget install OpenJS.NodeJS.LTS`, ou o instalador do site).
+5. **Clonar e preparar:**
+
+   ```powershell
+   git clone https://github.com/guindani-davi/acervo.git
+   ```
+
+   ```powershell
+   cd acervo; git switch claude/epic-feynman-icr459; npm ci
+   ```
+
+6. **Conferir:** `npm test` (testes Rust e da interface) e
+   `cargo clippy --workspace --all-targets -- -D warnings`.
+7. **Claude Code:** instalar o app do Claude, abrir a pasta do repositório na aba Code e pedir
+   algo como "leia o docs/CONTINUAR.md e continue de onde paramos". O `CLAUDE.md` é lido sozinho.
+
+Se um shell aberto antes da instalação não achar `cargo` ou `node`, abra outro (ou prefixe o
+PATH como diz o `CLAUDE.md`).
+
+## 3. Depois de formatar: o app
+
+1. `npm run build` gera o instalador em `target\release\bundle\nsis\`. Instalar com dois cliques e
+   responder **Sim** à pergunta do Defender (sem a exclusão, todo arquivo aberto é baixado
+   inteiro).
+2. Abrir o Acervo, entrar nas 4 contas (tela Contas) e conferir a pasta-base de cada uma
+   (`Acervo/`). Se guardou o `config.toml`, dá para colocá-lo em `%APPDATA%\Acervo\config\` antes
+   de abrir o app; ainda assim cada conta pede login de novo.
+3. Esperar a primeira sincronização terminar (tela Início) antes de abrir a pasta no Explorer.
+4. Emuladores:
+   - **RetroArch:** escanear a pasta `%USERPROFILE%\Acervo\Jogos\retroarch\roms` pelo
+     escaneamento manual (o automático lê os arquivos inteiros).
+   - **Eden:** diretório de jogos `%USERPROFILE%\Acervo\Jogos\switch\roms`. O Eden estável não lê
+     `.nsz`: descomprimir o jogo para `.nsp` ao lado do `.nsz` (o `.nsp` é ignorado pelo app e
+     fica só local).
+
+## 4. Onde o trabalho parou
+
+Fases 0 a 5 do plano prontas. Depois delas veio a análise (`docs/ANALISE.md`), com seis etapas:
+
+| Etapa | Estado | Commit |
+|---|---|---|
+| 1. Proteções pontuais (C2, A4, A1, A2, M8) | Feita, testada no Windows | `315043a`, `2729b10` |
+| 2. Registro do estado sincronizado e hash (C1, A3, M7, C3) | Feita, testada no Windows e no OneDrive real | `a4c44ae` |
+| 3. Decisões em `engine::plan` com testes de tabela; `writer.rs` dividido | Feita, testada no Windows | `d1fbcd9` |
+| 4. Estado por conta (A7), identidade de pastas (A6, A5) e uma varredura só | **Próxima** | |
+| 5. Interface: lista "precisa de você", apagados recentemente, conflitos | Pendente | |
+| 6. Cenários de teste no Windows automatizados | Pendente | |
+
+### Etapa 4, a próxima
+
+Ler antes as seções 5 (A5, A6, A7, K3, K6, K7), 7.3 e 7.4 da análise. Em resumo:
+
+- **A7, estado por conta:** cada conta passa a ter um estado (pronta, primeira sincronização,
+  ressincronizando, sem pasta-base). Listagem, passada da nuvem e escrita ignoram contas que não
+  estão prontas, em vez de tratar um índice vazio como "a nuvem apagou tudo". Hoje, se o OneDrive
+  forçar uma ressincronização ou a pasta `Acervo` de uma conta for renomeada, os placeholders dela
+  somem do disco, inclusive os fixados.
+- **A6, identidade de pastas:** a tabela `synced` passa a ter linhas de pasta (`kind`). Mover ou
+  renomear uma pasta com o app fechado vira um único mover na nuvem, em vez de mover arquivo por
+  arquivo e deixar a pasta antiga vazia na nuvem.
+- **A5:** arquivo só local dentro de uma pasta apagada ou renomeada na nuvem não pode recriar a
+  pasta antiga; com a identidade da pasta, ele acompanha a pasta nova ou fica marcado.
+- **Uma varredura só (7.3, K3, K6):** conectar → varrer o disco uma vez → decidir com
+  `engine::plan` → executar. Hoje há três varreduras (`local::reconcile`, `adopt_unseen_moves`,
+  `local_changes`) e `hides`/`tick_files` releem a tabela de operações a cada chamada.
+
+Como nas etapas anteriores: propor o desenho ao usuário e esperar aprovação antes de mexer; cada
+caso novo começa como um caso na tabela de `engine::plan`; testar no Windows numa pasta
+`_teste-acervo` (apagada no fim) e, se mexer no Graph, rodar `acervo-cli teste-escrita`.
+
+### Outros pontos abertos
+
+- **Achados médios ainda abertos** (seção 5 da análise): M1 (sem desfazer no PC), M2 (copiar
+  dentro do Acervo baixa e sobe de novo), M3 (pasta nova dividida entre contas por envios
+  paralelos), M4 (sem verificação de integridade no download), M5 (arquivo travado durante o
+  envio), M6 (mudar a lista de ignorados não reavalia nada).
+- **Código:** K4 (sem teste automático do código do Windows), K5 (erros classificados por texto),
+  K7 (concorrência sem dono claro), K8 (tempos fixos espalhados).
+- **Casos de uso não cobertos:** seção 6 da análise.
+- **Log repetido:** "pasta criada na nuvem" aparece uma vez por thread de envio quando várias
+  garantem a mesma pasta nova ao mesmo tempo (`create_folder` devolve a pasta existente; só o log
+  repete).
+- **Decisão do usuário pendente:** em 29/12 havia uma cópia de conflito em
+  `Series\Demon Slayer - Kimetsu no Yaiba (2019)\...S01E03...pt-BR.forced (conflito PC).ass`.
+  Escolher qual versão manter (a nuvem tem a outra com o nome original).

@@ -6,7 +6,8 @@ API, a mesma do OneDrive oficial). Serve principalmente o RetroArch e o Eden (em
 séries e música ficam num servidor Ubuntu com rclone, fora deste app.
 
 O plano completo, com as decisões e o porquê de cada uma, está em `docs/PLANO.md`. Leia antes de
-mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam os dados.
+mudar arquitetura. Onde o trabalho parou e o que vem a seguir: `docs/CONTINUAR.md` (também diz como
+montar o ambiente do zero). O `README.md` diz como rodar, a linha de comando e onde ficam os dados.
 
 ## Como trabalhar com o usuário
 
@@ -40,7 +41,9 @@ mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam
   conferiu a pergunta do Defender e a bandeja.
 - Análise da aplicação em `docs/ANALISE.md` (achados e ordem das etapas). Etapas 1 (proteções
   pontuais), 2 (registro do estado sincronizado, tabela `synced`, e hash `quickXorHash`) e 3
-  (decisões em `engine::plan` e `writer.rs` dividido em `writer/`) feitas e testadas no Windows. O comportamento de cada operação está em `docs/OPERACOES.md`.
+  (decisões em `engine::plan` e `writer.rs` dividido em `writer/`) feitas e testadas no Windows.
+  A próxima é a 4 (`docs/CONTINUAR.md`). O comportamento de cada operação está em
+  `docs/OPERACOES.md`.
 
 ## Estrutura
 
