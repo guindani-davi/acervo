@@ -384,7 +384,9 @@ acervo".
 
 ### Código
 
-**K1. `writer.rs` concentra coisas demais.** São 1.892 linhas com fila, threads, protocolo de envio,
+**K1. `writer.rs` concentra coisas demais.** _(Resolvido na etapa 3: as decisões estão em
+`engine::plan`, com testes de tabela, e a escrita virou a pasta `writer/` com `mod.rs`, `files.rs`,
+`ops.rs`, `upload.rs` e `failure.rs`.)_ Eram 1.892 linhas com fila, threads, protocolo de envio,
 política de conflito, renomear/apagar, religar depois da desinstalação, adoção de movimentos, trava
 de exclusão em massa e estado para a interface. Tem 4 testes, nenhum sobre as decisões que mexem na
 nuvem, porque elas chamam `MountHandle` e o Graph diretamente.
@@ -395,7 +397,9 @@ diferente (`untouched`, `same_item`, `was_ours`, `hides`, `protects`, `reclaim_f
 
 **K3. Três reconciliadores com regras diferentes.** `local::reconcile` (nuvem → disco) não entra em
 pastas comuns; `adopt_unseen_moves` e `local_changes` entram; `cached_files` só entra em pastas
-placeholder. Cada um percorre o disco por conta própria e em momentos diferentes.
+placeholder. Cada um percorre o disco por conta própria e em momentos diferentes. _(Etapa 3: as
+regras de cada item passaram a ser as mesmas funções de `engine::plan`; as varreduras continuam
+separadas e ficam para a etapa 4.)_
 
 **K4. O código do Windows não tem teste automático.** `mount::windows` e `mount::local` (mais de
 1.100 linhas) só foram testados à mão; o que se aprendeu está nas "armadilhas" do `CLAUDE.md`.
@@ -511,7 +515,17 @@ você" na interface, com as opções (renomear, manter os dois, desfazer). Isso 
    Windows: alterar com a mesma data e tamanho (gravando no lugar e trocando o arquivo inteiro),
    salvar com tamanho novo (arquivo enviado e arquivo vindo da nuvem), renomear sem reenviar e
    religar depois de o app parar.
-3. **Planejador puro com testes de tabela** cobrindo a matriz da seção 4; o `writer.rs` é dividido.
+3. **Planejador puro com testes de tabela** _(feita em 29/12)_: `engine::plan` tem as decisões de
+   arquivo novo ou alterado, movimento sem aviso, fila de renomear/apagar (ordem, trava de
+   exclusão em massa, o que fazer com cada falha), renomear e apagar conferindo o disco, e a passada
+   da nuvem para o disco. Nada lá fala com a rede ou mexe no disco; o hash entra como uma função
+   chamada só quando a decisão precisa. Os testes seguem as linhas da matriz da seção 4 (18 testes,
+   cerca de 100 casos). O `writer.rs` virou `writer/` (fila e threads, arquivos, operações, envio,
+   falhas), e `engine::local` usa as mesmas decisões. O comportamento não mudou: repetidos no
+   Windows criar, alterar com a mesma data e tamanho (no lugar e trocando o arquivo inteiro),
+   renomear sem reenviar, apagar, mover com o app fechado e religar depois de o app parar, e o
+   `acervo-cli teste-escrita` no OneDrive real. Uma passada só para tudo (seção 7.3) fica para a
+   etapa 4.
 4. **Estado por conta** (A7) e **identidade de pastas** (A6).
 5. **Interface:** lista "precisa de você", apagados recentemente, conflitos.
 6. **Testes no Windows:** um conjunto de cenários reais (mover com o app fechado, desinstalar e

@@ -39,13 +39,16 @@ mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam
   unslop nas telas. Testados no Windows: instalar por cima, desinstalar e reinstalar; o usuário
   conferiu a pergunta do Defender e a bandeja.
 - Análise da aplicação em `docs/ANALISE.md` (achados e ordem das etapas). Etapas 1 (proteções
-  pontuais) e 2 (registro do estado sincronizado, tabela `synced`, e hash `quickXorHash`) feitas e
-  testadas no Windows. O comportamento de cada operação está em `docs/OPERACOES.md`.
+  pontuais), 2 (registro do estado sincronizado, tabela `synced`, e hash `quickXorHash`) e 3
+  (decisões em `engine::plan` e `writer.rs` dividido em `writer/`) feitas e testadas no Windows. O comportamento de cada operação está em `docs/OPERACOES.md`.
 
 ## Estrutura
 
 - `crates/graph`: OAuth (PKCE + loopback) e Microsoft Graph (delta, download por trecho).
-- `crates/engine`: contas, índice SQLite, sincronização, backend da pasta, atividade, config.
+- `crates/engine`: contas, índice SQLite, sincronização, backend da pasta, atividade, config. As
+  decisões da escrita e da passada da nuvem ficam em `engine::plan` (sem rede nem disco, com
+  testes de tabela da matriz de `docs/ANALISE.md`); `engine::writer` e `engine::local` só as
+  executam. Caso novo de sincronização: primeiro um caso na tabela, depois o código.
 - `crates/mount`: a pasta no Explorer (crate `cloud-filter`). Código real só em `#[cfg(windows)]`.
 - `crates/cli`: `acervo-cli` (`sync`, `tree`, `find`, `collisions`, `stats`, `mount`, `unmount`,
   `cache`, `fixar`, `liberar`, `fila [confirmar|restaurar]`, `teste-escrita`).
@@ -113,7 +116,7 @@ mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam
 - Entre renomear/apagar no PC e a nuvem mudar, o Windows pode pedir a pasta de novo: sem
   `WriteService::hides` na listagem, o nome antigo volta do índice; sem `reconcile_keeping`, a
   passada das mudanças da nuvem apaga o destino do renomear. Renomear também tira a marca de
-  sincronizado sem mudar o conteúdo (`writer::untouched` compara a data com a do blob).
+  sincronizado sem mudar o conteúdo (`plan::untouched` compara a data com a do blob).
 - O delta manda itens apagados sem `name` (`DriveItem::name` tem `#[serde(default)]`); sem isso a
   conta inteira para de sincronizar com "error decoding response body".
 - Apagar pela Lixeira gera dois avisos (renomear para fora e apagar); o segundo dá 404, tratado
@@ -162,7 +165,7 @@ mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam
   com data e tamanho iguais aos da nuvem, era religado sem enviar. `WriteService::reclaim_file` só
   religa com o hash igual e transforma o resto em alteração do mesmo item.
 - Data e tamanho iguais não provam conteúdo igual: marcar como sincronizado passa pelo hash
-  (`writer::same_as_synced`). Ler um placeholder para o hash usa `MountHandle::open_local_only`, que
+  (`plan::same_as_synced`). Ler um placeholder para o hash usa `MountHandle::open_local_only`, que
   faz o pedido de dados do próprio app falhar em vez de baixar (o Windows às vezes diz que o arquivo
   está inteiro quando não está).
 - No OneDrive pessoal: gravar `fileSystemInfo.lastModifiedDateTime` muda o `lastModifiedDateTime` do

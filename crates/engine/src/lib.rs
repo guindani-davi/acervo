@@ -20,6 +20,7 @@ pub mod library;
 pub mod local;
 pub mod mount_backend;
 pub mod paths;
+pub mod plan;
 pub mod runtime;
 pub mod sync;
 pub mod tokens;

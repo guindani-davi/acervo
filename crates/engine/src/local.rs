@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use mount::{BackendError, Entry, LocalItem, MountError, Pin};
 
 use crate::index::key;
+use crate::plan::{self, Reconcile, TreeChild};
 
 /// O disco, visto pelas regras desta parte.
 pub trait LocalFs: Send + Sync {
@@ -124,45 +125,24 @@ fn reconcile_dir(
 
     for item in local {
         let path = join(dir, &item.name);
-        let Some(state) = &item.placeholder else {
-            // Arquivo ou pasta comum: não é do Acervo.
-            continue;
-        };
-        if keep(&path) {
-            continue;
-        }
         let target = wanted.get(&key(&item.name));
-        match (item.is_folder, target) {
-            (true, Some(entry)) if entry.is_folder => {
-                reconcile_dir(fs, expected, keep, &path, report)?;
-            }
-            (true, _) => {
+        match plan::reconcile_item(&item, target, keep(&path)) {
+            Reconcile::Leave => {}
+            Reconcile::Recurse => reconcile_dir(fs, expected, keep, &path, report)?,
+            Reconcile::RemoveTree => {
                 remove_tree(fs, &path, report);
             }
-            (false, Some(entry)) if !entry.is_folder => {
-                if !state.in_sync {
-                    // Alterado no computador: não sobrescrever.
-                    continue;
-                }
-                let changed = item.size != entry.size
-                    || item.modified_unix != entry.modified_unix
-                    || !crate::mount_backend::same_item(&state.blob, &entry.blob);
-                if changed {
-                    match fs.replace(&path, entry) {
-                        Ok(()) => report.replaced.push(path),
-                        Err(error) => skip(report, path, error),
-                    }
-                }
-            }
-            (false, _) => {
-                if !state.in_sync {
-                    continue;
-                }
-                match fs.remove(&path) {
-                    Ok(()) => report.removed.push(path),
+            Reconcile::Replace => {
+                let entry = target.expect("item da nuvem");
+                match fs.replace(&path, entry) {
+                    Ok(()) => report.replaced.push(path),
                     Err(error) => skip(report, path, error),
                 }
             }
+            Reconcile::Remove => match fs.remove(&path) {
+                Ok(()) => report.removed.push(path),
+                Err(error) => skip(report, path, error),
+            },
         }
     }
     Ok(())
@@ -182,21 +162,17 @@ fn remove_tree(fs: &dyn LocalFs, dir: &str, report: &mut ReconcileReport) -> boo
     let mut empty = true;
     for item in items {
         let path = join(dir, &item.name);
-        match &item.placeholder {
-            None => {
+        match plan::tree_child(&item) {
+            TreeChild::Keep => {
                 report.kept.push(path);
                 empty = false;
             }
-            Some(_) if item.is_folder => {
+            TreeChild::Recurse => {
                 if !remove_tree(fs, &path, report) {
                     empty = false;
                 }
             }
-            Some(state) if !state.in_sync => {
-                report.kept.push(path);
-                empty = false;
-            }
-            Some(_) => match fs.remove(&path) {
+            TreeChild::Remove => match fs.remove(&path) {
                 Ok(()) => report.removed.push(path),
                 Err(error) => {
                     skip(report, path, error);
