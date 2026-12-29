@@ -456,6 +456,10 @@ impl SyncFilter for AcervoFilter {
         ticket: ticket::FetchData,
         info: info::FetchData,
     ) -> CResult<()> {
+        if is_own(&request) && crate::local_only::blocked(&self.relative(&request.path())) {
+            // O próprio app conferindo o hash: o que não está no disco não é baixado.
+            return Err(CloudErrorKind::Unsuccessful);
+        }
         let required = info.required_file_range();
         let file_size = request.file_size();
         let file = request.file_id();

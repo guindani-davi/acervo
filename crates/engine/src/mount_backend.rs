@@ -116,6 +116,39 @@ pub struct LibraryBackend {
 }
 
 impl LibraryBackend {
+    /// Primeiro download de uma versão: grava como o arquivo estava, para saber depois se um
+    /// programa o alterou (mesmo trocando o arquivo inteiro, o que tira o placeholder).
+    fn note_downloaded(&self, request: &ReadRequest, account_id: &str, item_id: &str) {
+        let Some((_, _, base)) = decode_blob_full(&request.blob) else {
+            return;
+        };
+        // O hash do índice só vale se o índice estiver na mesma versão do placeholder.
+        let quick_xor = self
+            .index
+            .item(account_id, item_id)
+            .ok()
+            .flatten()
+            .filter(|item| item.modified_at.as_deref().and_then(parse_rfc3339) == base)
+            .and_then(|item| item.quick_xor);
+        let row = crate::index::SyncedFile {
+            path: request.path.clone(),
+            account_id: account_id.to_owned(),
+            item_id: item_id.to_owned(),
+            size: request.file_size,
+            // O placeholder tem a data da nuvem.
+            local_mtime: base,
+            cloud_mtime: base,
+            ctag: None,
+            quick_xor,
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs() as i64);
+        if let Err(error) = self.index.note_downloaded(&row, now) {
+            tracing::debug!(arquivo = %request.path, %error, "não foi possível gravar o download no registro");
+        }
+    }
+
     pub fn new(
         index: Arc<Index>,
         config: Arc<ConfigStore>,
@@ -460,10 +493,11 @@ impl Backend for LibraryBackend {
         ));
         // Cancelada não é erro: o programa fechou o arquivo antes do fim do pedido.
         let error = error_kind(&result).map(ToString::to_string);
-        if error.is_none()
-            && let Some(cache) = &self.cache
-        {
-            cache.record_download(&request.path);
+        if error.is_none() {
+            self.note_downloaded(request, &account, &item);
+            if let Some(cache) = &self.cache {
+                cache.record_download(&request.path);
+            }
         }
         self.activity.finish(id, error);
         result
@@ -530,6 +564,27 @@ fn graph_error(error: GraphError) -> BackendError {
     }
 }
 
+/// Segundos desde 1970 → `2026-11-20T18:30:00Z`.
+pub fn format_rfc3339(unix: i64) -> String {
+    let (days, seconds) = (unix.div_euclid(86_400), unix.rem_euclid(86_400));
+    // Data a partir dos dias desde 1970 (algoritmo de Howard Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        seconds / 3600,
+        seconds % 3600 / 60,
+        seconds % 60
+    )
+}
+
 /// `2026-11-20T18:30:00Z` (ou com frações de segundo) → segundos desde 1970.
 pub fn parse_rfc3339(text: &str) -> Option<i64> {
     let text = text.strip_suffix('Z')?;
@@ -593,6 +648,16 @@ mod tests {
             Some(1_709_208_000)
         );
         assert_eq!(parse_rfc3339("2024-02-29"), None);
+    }
+
+    #[test]
+    fn formats_dates_back() {
+        assert_eq!(format_rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_rfc3339(1_795_199_400), "2026-11-20T18:30:00Z");
+        assert_eq!(format_rfc3339(1_709_208_000), "2024-02-29T12:00:00Z");
+        for unix in [-86_401, 951_782_400, 4_102_444_799, 1_767_225_599] {
+            assert_eq!(parse_rfc3339(&format_rfc3339(unix)), Some(unix), "{unix}");
+        }
     }
 
     struct Harness {

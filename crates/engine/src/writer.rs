@@ -26,9 +26,10 @@ use crate::activity::{ActivityLog, NewTransfer};
 use crate::config::ConfigStore;
 use crate::dto::{HeldDelete, TransferDirection, WriteProblem, WriteStatus};
 use crate::error::EngineError;
-use crate::index::{Index, NewWriteOp, SavedUpload, WriteOp, WriteOpKind, key};
+use crate::hash;
+use crate::index::{Index, NewWriteOp, SavedUpload, SyncedFile, WriteOp, WriteOpKind, key};
 use crate::mount_backend::{
-    FOLDER_BLOB, decode_blob, decode_blob_full, encode_blob, parse_rfc3339,
+    FOLDER_BLOB, decode_blob, decode_blob_full, encode_blob, format_rfc3339, parse_rfc3339,
 };
 use crate::sync::SyncObserver;
 use crate::write_rules::{
@@ -325,6 +326,50 @@ fn untouched(local: &LocalItem) -> bool {
         .is_some_and(|base| local.modified_unix == Some(base))
 }
 
+/// A linha do estado sincronizado para um item recém-confirmado na nuvem.
+fn synced_row(path: &str, account_id: &str, item: &DriveItem, local: &LocalItem) -> SyncedFile {
+    SyncedFile {
+        path: path.to_owned(),
+        account_id: account_id.to_owned(),
+        item_id: item.id.clone(),
+        size: local.size,
+        local_mtime: local.modified_unix,
+        cloud_mtime: item
+            .last_modified_date_time
+            .as_deref()
+            .and_then(parse_rfc3339),
+        ctag: item.c_tag.clone(),
+        quick_xor: item
+            .hashes()
+            .and_then(|hashes| hashes.quick_xor_hash.clone()),
+    }
+}
+
+/// Data e tamanho do arquivo iguais aos da última sincronização. Com a linha do registro, compara
+/// com ela; sem, com a data com que o placeholder veio da nuvem ([`untouched`]).
+fn same_metadata(local: &LocalItem, row: Option<&SyncedFile>) -> bool {
+    match row {
+        Some(row) => row.size == local.size && row.local_mtime == local.modified_unix,
+        None => untouched(local),
+    }
+}
+
+/// A nuvem mudou o conteúdo desde a última sincronização? Com a linha do registro, pela versão do
+/// conteúdo (`cTag`, que não muda ao renomear); sem ela, pela data guardada no placeholder.
+fn cloud_changed(row: Option<&SyncedFile>, cloud: &DriveItem, base: Option<i64>) -> bool {
+    let cloud_modified = cloud
+        .last_modified_date_time
+        .as_deref()
+        .and_then(parse_rfc3339);
+    match row {
+        Some(row) => match (&row.ctag, &cloud.c_tag) {
+            (Some(before), Some(now)) => before != now,
+            _ => cloud_modified != row.cloud_mtime,
+        },
+        None => base.is_some() && cloud_modified != base,
+    }
+}
+
 /// Exclusões que estão dentro de outra exclusão da mesma lista não contam de novo.
 pub fn top_level_deletes(paths: &[String]) -> Vec<usize> {
     (0..paths.len())
@@ -371,6 +416,13 @@ impl WriteService {
             state.running = Some(running.clone());
             state.generation
         };
+        match self.index.prune_synced() {
+            Ok(0) => {}
+            Ok(pruned) => tracing::debug!(linhas = pruned, "registro de sincronizados limpo"),
+            Err(error) => {
+                tracing::warn!(%error, "não foi possível limpar o registro de sincronizados")
+            }
+        }
         self.reclaim_folders(&running);
         self.adopt_unseen_moves(&running);
         let service = self.clone();
@@ -1046,8 +1098,55 @@ impl WriteService {
             return Ok(false);
         };
         let modified = item.modified_at.as_deref().and_then(parse_rfc3339);
-        if item.size != local.size || modified.is_none() || modified != local.modified_unix {
-            return Ok(false);
+        let row = self
+            .index
+            .synced(path)
+            .map_err(Failure::from)?
+            .filter(|row| row.account_id == item.account_id && row.item_id == item.id);
+        // Arquivo comum está inteiro no disco: com hash conhecido, só o conteúdo decide. Data e
+        // tamanho iguais não bastam (C1): um programa que salva trocando o arquivo inteiro deixa
+        // um arquivo comum no lugar do placeholder, e pode preservar os dois.
+        let expected = item
+            .quick_xor
+            .as_deref()
+            .or(row.as_ref().and_then(|row| row.quick_xor.as_deref()));
+        let same = item.size == local.size
+            && match expected {
+                Some(expected) => {
+                    let file = running.handle.open_stable(path)?;
+                    hash::same_hash(&hash::quick_xor(file)?, expected)
+                }
+                // Sem hash: baixado e desfeito pela desinstalação (a data é a da nuvem),
+                // ou enviado e o app parou antes de converter (A3, o registro guardou).
+                None => {
+                    (modified.is_some() && modified == local.modified_unix)
+                        || row.as_ref().is_some_and(|row| {
+                            row.size == local.size && row.local_mtime == local.modified_unix
+                        })
+                }
+            };
+        if !same {
+            // O mesmo item, sincronizado, que só mudou no computador: um programa salvou
+            // trocando o arquivo inteiro. Volta a ser placeholder "alterado" e sobe como alteração
+            // do item, sem cópia "(conflito PC)".
+            let cloud_unchanged = row.as_ref().is_some_and(|row| {
+                match (row.quick_xor.as_deref(), item.quick_xor.as_deref()) {
+                    (Some(before), Some(now)) => hash::same_hash(before, now),
+                    _ => modified.is_some() && modified == row.cloud_mtime,
+                }
+            });
+            if !cloud_unchanged {
+                return Ok(false);
+            }
+            running
+                .handle
+                .adopt(path, &encode_blob(&item.account_id, &item.id, modified))?;
+            tracing::info!(
+                caminho = path,
+                "arquivo trocado por inteiro no computador; sobe como alteração"
+            );
+            self.retry_path(path, Duration::ZERO);
+            return Ok(true);
         }
         let entry = Entry {
             name: item.name.clone(),
@@ -1060,8 +1159,102 @@ impl WriteService {
             .handle
             .convert(path, &entry)
             .map_err(Failure::from)?;
-        tracing::info!(caminho = path, "arquivo baixado religado ao item da nuvem");
+        self.remember(
+            running,
+            SyncedFile {
+                path: path.to_owned(),
+                account_id: item.account_id.clone(),
+                item_id: item.id.clone(),
+                size: item.size,
+                local_mtime: None,
+                cloud_mtime: modified,
+                ctag: None,
+                quick_xor: item.quick_xor.clone(),
+            },
+        )?;
+        tracing::info!(
+            caminho = path,
+            "arquivo do computador religado ao item da nuvem"
+        );
         Ok(true)
+    }
+
+    /// A linha do registro para o placeholder em `path`, se ainda vale: do mesmo item e do mesmo
+    /// placeholder (a data da nuvem no blob é a da linha; a passada da nuvem troca as duas).
+    fn synced_for(&self, path: &str, local: &LocalItem) -> Result<Option<SyncedFile>, Failure> {
+        let Some((account_id, item_id, base)) = local
+            .placeholder
+            .as_ref()
+            .and_then(|state| decode_blob_full(&state.blob))
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .index
+            .synced(path)
+            .map_err(Failure::from)?
+            .filter(|row| {
+                row.account_id == account_id && row.item_id == item_id && row.cloud_mtime == base
+            }))
+    }
+
+    /// Placeholder que o Windows deu como alterado: o conteúdo ainda é o da última sincronização?
+    /// Data e tamanho iguais não bastam (C1: há programas que gravam e preservam os dois). Com o
+    /// arquivo inteiro no disco, compara o hash com `expected` (o da nuvem) ou o do registro.
+    fn same_as_synced(
+        &self,
+        running: &Running,
+        path: &str,
+        local: &LocalItem,
+        expected: Option<&str>,
+    ) -> Result<bool, Failure> {
+        let Some(state) = local.placeholder.as_ref() else {
+            return Ok(false);
+        };
+        let row = self.synced_for(path, local)?;
+        if !same_metadata(local, row.as_ref()) {
+            return Ok(false);
+        }
+        if state.on_disk < local.size {
+            // Nem tudo está no disco: nenhum programa gravou (gravar baixa o arquivo inteiro).
+            return Ok(true);
+        }
+        let Some(expected) = expected.or(row.as_ref().and_then(|row| row.quick_xor.as_deref()))
+        else {
+            tracing::info!(
+                caminho = path,
+                "sem hash da nuvem para conferir; o arquivo sobe de novo"
+            );
+            return Ok(false);
+        };
+        let file = running.handle.open_local_only(path)?;
+        match hash::quick_xor(file) {
+            Ok(actual) if hash::same_hash(&actual, expected) => Ok(true),
+            Ok(_) => {
+                tracing::info!(
+                    caminho = path,
+                    "conteúdo mudou com a mesma data e tamanho; o arquivo sobe"
+                );
+                Ok(false)
+            }
+            Err(error) => {
+                // Um trecho não estava no disco (o Windows disse que estava): não foi alterado.
+                tracing::debug!(caminho = path, %error, "arquivo não está inteiro no disco");
+                Ok(true)
+            }
+        }
+    }
+
+    /// Grava no registro que `row.path` está igual nos dois lados, com a data e o tamanho que o
+    /// arquivo tem agora no disco (converter e marcar como sincronizado mudam a data).
+    fn remember(&self, running: &Running, mut row: SyncedFile) -> Result<(), Failure> {
+        if let Some(now) = running.handle.inspect(&row.path)? {
+            row.size = now.size;
+            row.local_mtime = now.modified_unix;
+        }
+        self.index
+            .record_synced(&row, now_unix())
+            .map_err(Failure::from)
     }
 
     /// Espaço livre de uma conta (guardado por um minuto).
@@ -1224,7 +1417,8 @@ impl WriteService {
         let Some((account_id, item_id, base)) = decode_blob_full(&state.blob) else {
             return Ok(());
         };
-        if state.on_disk < local.size && !untouched(local) {
+        let row = self.synced_for(path, local)?;
+        if state.on_disk < local.size && !same_metadata(local, row.as_ref()) {
             // Um programa que grava o arquivo baixa tudo antes; parcial aqui não é alteração.
             tracing::debug!(
                 caminho = path,
@@ -1256,18 +1450,22 @@ impl WriteService {
             )?;
             return self.finish_upload(running, path, local, &account_id, &item, true);
         };
-        let cloud_modified = cloud
-            .last_modified_date_time
-            .as_deref()
-            .and_then(parse_rfc3339);
-        if untouched(local) && cloud_modified == base && cloud.size == local.size {
+        let changed_in_cloud = cloud_changed(row.as_ref(), &cloud, base);
+        let cloud_hash = cloud
+            .hashes()
+            .and_then(|hashes| hashes.quick_xor_hash.as_deref());
+        if !changed_in_cloud
+            && cloud.size == local.size
+            && self.same_as_synced(running, path, local, cloud_hash)?
+        {
             // O Windows tira a marca de sincronizado ao renomear, sem o conteúdo mudar.
             running
                 .handle
                 .mark_synced(path, &entry_for(&account_id, &cloud))?;
+            self.remember(running, synced_row(path, &account_id, &cloud, local))?;
             return Ok(());
         }
-        if base.is_some() && cloud_modified != base {
+        if changed_in_cloud {
             // Mudou nos dois lados: a versão do computador sobe com outro nome.
             let parent_id = match cloud.parent_id() {
                 Some(parent) => parent.to_owned(),
@@ -1315,6 +1513,12 @@ impl WriteService {
             .map_err(Failure::from)?;
         self.spend(account_id, item.size);
         self.state.lock().expect("lock").library_dirty = true;
+        // Antes de converter: se o app parar aqui, a próxima abertura religa o arquivo ao item
+        // em vez de enviar de novo como "(conflito PC)" (A3).
+        let row = synced_row(path, account_id, item, before);
+        self.index
+            .record_synced(&row, now_unix())
+            .map_err(Failure::from)?;
         let entry = entry_for(account_id, item);
         let now = running.handle.inspect(path)?;
         let unchanged = now.as_ref().is_some_and(|now| {
@@ -1333,6 +1537,7 @@ impl WriteService {
         } else {
             running.handle.convert(path, &entry)?;
         }
+        self.remember(running, row)?;
         tracing::info!(
             caminho = path,
             conta = account_id,
@@ -1421,6 +1626,8 @@ impl WriteService {
     ) -> Result<DriveItem, Failure> {
         let mut file = running.handle.open_stable(path)?;
         let size = file.metadata()?.len();
+        // A nuvem guarda a data do arquivo no computador, e não a do envio (M7).
+        let modified = local.modified_unix.map(format_rfc3339);
         let transfer = self.activity.start(NewTransfer {
             direction: TransferDirection::Upload,
             path,
@@ -1447,13 +1654,31 @@ impl WriteService {
                                     .await?
                             }
                         };
-                        Ok::<_, Failure>(item)
+                        let Some(modified) = modified.as_deref() else {
+                            return Ok(item);
+                        };
+                        match graph.set_modified(&token, &item.id, modified).await {
+                            Ok(updated) => Ok::<_, Failure>(updated),
+                            Err(error) => {
+                                // O conteúdo já subiu; sem a data, a nuvem mostra a do envio.
+                                tracing::warn!(caminho = path, %error, "não foi possível gravar a data na nuvem");
+                                Ok(item)
+                            }
+                        }
                     })
                 })
                 .inspect(|_| self.activity.progress(transfer, size))
         } else {
             self.send_chunks(
-                running, path, local, account_id, &target, &mut file, size, transfer,
+                running,
+                path,
+                local,
+                account_id,
+                &target,
+                &mut file,
+                size,
+                transfer,
+                modified.as_deref(),
             )
         };
         self.activity
@@ -1472,6 +1697,7 @@ impl WriteService {
         file: &mut std::fs::File,
         size: u64,
         transfer: crate::activity::TransferId,
+        modified: Option<&str>,
     ) -> Result<DriveItem, Failure> {
         let graph = self.accounts.graph();
         // Uma sessão guardada só serve para o mesmo arquivo, do mesmo tamanho e data.
@@ -1511,11 +1737,13 @@ impl WriteService {
                         let token = self.token(account_id).await?;
                         let session = match target {
                             Target::New { parent_id, name } => {
-                                graph.upload_session_new(&token, parent_id, name).await?
+                                graph
+                                    .upload_session_new(&token, parent_id, name, modified)
+                                    .await?
                             }
                             Target::Replace { item_id, if_match } => {
                                 graph
-                                    .upload_session_replace(&token, item_id, *if_match)
+                                    .upload_session_replace(&token, item_id, *if_match, modified)
                                     .await?
                             }
                         };
@@ -1821,20 +2049,33 @@ impl WriteService {
                 self.index
                     .rebuild_account_paths(account_id)
                     .map_err(Failure::from)?;
+                self.index
+                    .move_synced(&op.path, target)
+                    .map_err(Failure::from)?;
             } else {
                 let cloud_path = join(&self.cloud_dir(account_id, to_dir), &item.name);
                 self.index
                     .place(account_id, &item, &cloud_path)
                     .map_err(Failure::from)?;
+                self.index
+                    .move_synced(&op.path, target)
+                    .map_err(Failure::from)?;
                 // A nuvem pode ter mudado a data: o placeholder acompanha, sem liberar nada.
+                // Renomear tira a marca de sincronizado; o conteúdo é conferido antes de voltar.
                 let synced = local
                     .placeholder
                     .as_ref()
                     .is_some_and(|state| state.in_sync);
-                if (synced || untouched(&local)) && local.size == item.size {
+                let cloud_hash = item
+                    .hashes()
+                    .and_then(|hashes| hashes.quick_xor_hash.as_deref());
+                if local.size == item.size
+                    && (synced || self.same_as_synced(running, target, &local, cloud_hash)?)
+                {
                     running
                         .handle
                         .mark_synced(target, &entry_for(account_id, &item))?;
+                    self.remember(running, synced_row(target, account_id, &item, &local))?;
                 }
             }
         }
@@ -1871,6 +2112,7 @@ impl WriteService {
                 .map_err(Failure::from)?;
             deleted += 1;
         }
+        self.index.forget_synced(&op.path).map_err(Failure::from)?;
         if deleted > 0 {
             self.state.lock().expect("lock").library_dirty = true;
             tracing::info!(caminho = %op.path, "apagado na nuvem (vai para a lixeira do OneDrive)");
@@ -1987,6 +2229,68 @@ mod tests {
             }),
             Failure::Retry(_)
         ));
+    }
+
+    fn cloud_item(modified: &str, ctag: Option<&str>) -> DriveItem {
+        serde_json::from_value(serde_json::json!({
+            "id": "i1", "name": "a.srm", "size": 8, "file": {},
+            "lastModifiedDateTime": modified, "cTag": ctag,
+        }))
+        .unwrap()
+    }
+
+    fn row(ctag: Option<&str>, cloud_mtime: i64) -> SyncedFile {
+        SyncedFile {
+            path: "a.srm".into(),
+            account_id: "A".into(),
+            item_id: "i1".into(),
+            size: 8,
+            local_mtime: Some(500),
+            cloud_mtime: Some(cloud_mtime),
+            ctag: ctag.map(str::to_owned),
+            quick_xor: None,
+        }
+    }
+
+    #[test]
+    fn cloud_change_uses_the_content_tag_when_there_is_one() {
+        let t0 = "2026-12-29T10:00:00Z";
+        let t0_unix = parse_rfc3339(t0).unwrap();
+        let later = "2026-12-29T11:00:00Z";
+        // Renomeado na nuvem: a data muda, a versão do conteúdo não.
+        assert!(!cloud_changed(
+            Some(&row(Some("c1"), t0_unix)),
+            &cloud_item(later, Some("c1")),
+            Some(t0_unix)
+        ));
+        assert!(cloud_changed(
+            Some(&row(Some("c1"), t0_unix)),
+            &cloud_item(t0, Some("c2")),
+            Some(t0_unix)
+        ));
+        // Sem cTag dos dois lados: a data da linha.
+        assert!(cloud_changed(
+            Some(&row(None, t0_unix)),
+            &cloud_item(later, Some("c1")),
+            Some(t0_unix)
+        ));
+        // Sem linha: como antes, a data do placeholder.
+        assert!(!cloud_changed(None, &cloud_item(t0, None), Some(t0_unix)));
+        assert!(cloud_changed(None, &cloud_item(later, None), Some(t0_unix)));
+        assert!(!cloud_changed(None, &cloud_item(later, None), None));
+    }
+
+    #[test]
+    fn same_metadata_prefers_the_recorded_state() {
+        let mut item = local("a.srm", false, Some(false));
+        item.size = 8;
+        item.modified_unix = Some(500);
+        assert!(same_metadata(&item, Some(&row(None, 1))));
+        item.modified_unix = Some(501);
+        assert!(!same_metadata(&item, Some(&row(None, 1))));
+        item.modified_unix = Some(500);
+        item.size = 9;
+        assert!(!same_metadata(&item, Some(&row(None, 1))));
     }
 
     #[test]

@@ -36,8 +36,11 @@ mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam
   massa com `acervo-cli fila confirmar|restaurar`) e no OneDrive real (`acervo-cli teste-escrita`).
 - Fase 5 feita (`docs/PLANO.md` §5.6): iniciar com o Windows, bandeja com pausar, instalador com
   a exclusão do Defender e desinstalação que desfaz a pasta (`acervo.exe --uninstall`), passada da
-  unslop nas telas. Testados no Windows: instalar por cima, desinstalar e reinstalar. Falta o
-  usuário ver a pergunta do Defender (só aparece com clique) e a bandeja.
+  unslop nas telas. Testados no Windows: instalar por cima, desinstalar e reinstalar; o usuário
+  conferiu a pergunta do Defender e a bandeja.
+- Análise da aplicação em `docs/ANALISE.md` (achados e ordem das etapas). Etapas 1 (proteções
+  pontuais) e 2 (registro do estado sincronizado, tabela `synced`, e hash `quickXorHash`) feitas e
+  testadas no Windows. O comportamento de cada operação está em `docs/OPERACOES.md`.
 
 ## Estrutura
 
@@ -123,6 +126,8 @@ mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam
 - Apagar placeholder pelo próprio app passa pelo callback `delete`: só o processo do Acervo é
   aprovado (apagar pelo Explorer continua recusado até a fase 4).
 - Neste Windows o `cargo` não está no PATH de shells antigos: prefixar `C:\Users\Davi\.cargo\bin`.
+  Para `npm run build` (instalador), prefixar também `C:\Users\Davi\AppData\Local\Programs\nodejs`,
+  senão o script do Tauri falha com "node não é reconhecido".
 - `prettier --write` numa pasta troca CRLF por LF em arquivos que não mudaram: rodar só nos
   arquivos alterados, ou desfazer depois os que não aparecem no `git diff`.
 - O instalador do Tauri roda o desinstalador da versão antiga ao atualizar ou reinstalar. Os
@@ -152,3 +157,14 @@ mudar arquitetura. O `README.md` diz como rodar, a linha de comando e onde ficam
 - Notas de comportamento da Cloud Files API, testadas pelos autores da `cloud-filter`, estão no
   repositório `ho-229/cloud-filter-rs` (`tests/behavior/lifecycle.md` e
   `examples/cloud-mirror/DESIGN.md`).
+- Programas que salvam criando o arquivo de novo (`CREATE_ALWAYS`, como `File.WriteAllText`) trocam
+  o placeholder por um arquivo comum. Sem o registro (`synced`), isso subia como "(conflito PC)" ou,
+  com data e tamanho iguais aos da nuvem, era religado sem enviar. `WriteService::reclaim_file` só
+  religa com o hash igual e transforma o resto em alteração do mesmo item.
+- Data e tamanho iguais não provam conteúdo igual: marcar como sincronizado passa pelo hash
+  (`writer::same_as_synced`). Ler um placeholder para o hash usa `MountHandle::open_local_only`, que
+  faz o pedido de dados do próprio app falhar em vez de baixar (o Windows às vezes diz que o arquivo
+  está inteiro quando não está).
+- No OneDrive pessoal: gravar `fileSystemInfo.lastModifiedDateTime` muda o `lastModifiedDateTime` do
+  item (a data que vai para o placeholder); a `cTag` só muda com o conteúdo (não ao renomear, mover
+  ou gravar a data), mas renomear muda a data. Conflito usa a `cTag` do registro.

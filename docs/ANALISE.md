@@ -225,9 +225,9 @@ Cada linha é o que acontece hoje. "Risco" aponta para os achados da seção 5.
 
 | Ação | Resultado | Risco |
 |---|---|---|
-| Criar arquivo | Sobe, vira placeholder sincronizado | A3 se o app cair entre o envio e a conversão |
+| Criar arquivo | Sobe, vira placeholder sincronizado | — (A3 corrigido na etapa 2) |
 | Criar pasta vazia | Nada; sobe com o primeiro arquivo | — |
-| Alterar arquivo baixado | Substitui na nuvem ou "(conflito PC)" | C1 se o programa preservar a data |
+| Alterar arquivo baixado | Substitui na nuvem ou "(conflito PC)"; salvar trocando o arquivo inteiro também substitui (etapa 2) | — (C1 corrigido na etapa 2) |
 | Alterar arquivo enquanto ele sobe | Detecta no fim e sobe de novo | M5 programa pode não conseguir gravar durante o envio |
 | Renomear/mover arquivo ou pasta | Renomeia/move na nuvem, mesma conta | A2 se a nuvem recusar (nome já existe) |
 | Mover entre pastas de contas diferentes | O item fica na conta dele; a pasta de destino é criada nessa conta | Estrutura duplicada entre contas (esperado) |
@@ -250,7 +250,7 @@ Cada linha é o que acontece hoje. "Risco" aponta para os achados da seção 5.
 | Mover/renomear pasta | Cada arquivo é movido; a pasta antiga fica vazia na nuvem | A6 |
 | Apagar | A nuvem não sabe; o arquivo volta quando a pasta for reativada | Esperado, mas confunde |
 | Desinstalar | Pasta desfeita; o que estava só na nuvem some do disco; baixados viram comuns | — |
-| Reinstalar | Pasta aceita de volta; pastas e arquivos idênticos religados | A3 se algo diferir |
+| Reinstalar | Pasta aceita de volta; pastas e arquivos com o mesmo hash religados | — |
 
 ### 4.3 Na nuvem
 
@@ -269,7 +269,8 @@ Cada linha é o que acontece hoje. "Risco" aponta para os achados da seção 5.
 
 ### Críticos (pode perder conteúdo)
 
-**C1. A heurística `untouched` pode marcar como sincronizado um arquivo que mudou.**
+**C1. A heurística `untouched` pode marcar como sincronizado um arquivo que mudou.** _(Corrigido na
+etapa 2: com o conteúdo inteiro no disco, só marca com o hash igual ao da nuvem.)_
 `writer::untouched` considera um placeholder "não alterado" quando a data local é igual à data da
 nuvem guardada no blob. `upload_changed` então só marca como sincronizado, sem enviar, se o tamanho
 também bate (`writer.rs`, `upload_changed`); `apply_rename` faz o mesmo depois de um renomear.
@@ -303,7 +304,8 @@ Se o nome já existe na nuvem e o índice ainda não sabia, o PC fica com o nome
 antigo. Na próxima procura por movimentos sem aviso a operação é recriada e falha de novo; enquanto
 isso, o nome antigo volta a aparecer no PC quando a pasta for reativada.
 
-**A3. Uma falha entre o envio e a conversão gera duplicata "(conflito PC)".**
+**A3. Uma falha entre o envio e a conversão gera duplicata "(conflito PC)".** _(Corrigido na etapa
+2: o registro é gravado antes de converter, e religar compara o hash.)_
 Em `finish_upload`, o item é registrado no índice e só depois o arquivo é convertido em placeholder.
 Se a conversão falhar (arquivo aberto por outro programa, app fechado nessa hora), o arquivo segue
 comum. Na próxima vez `reclaim_file` não o reconhece (a data na nuvem é a do envio, não a do
@@ -357,7 +359,8 @@ de vários GB fica travado por muito tempo.
 **M6. Mudar a lista de ignorados não reavalia nada.** O que já subiu continua na nuvem; o que
 deixou de ser ignorado só sobe na próxima abertura ou se mudar.
 
-**M7. Datas originais se perdem.** O envio não manda `fileSystemInfo.lastModifiedDateTime`; o
+**M7. Datas originais se perdem.** _(Corrigido na etapa 2: o envio grava a data do computador, que
+passa a ser a data do item na nuvem.)_ O envio não manda `fileSystemInfo.lastModifiedDateTime`; o
 arquivo convertido passa a ter a data do envio. Também é por isso que `reclaim_file` não reconhece
 arquivos depois de A3.
 
@@ -366,6 +369,15 @@ envio, no máximo duas com arquivos acima de 64 MB, e os pequenos passam na fren
 estiver pronto há mais tempo; com dois arquivos de vários GB subindo, um `.srm` novo ou um arquivo
 de teste de poucos bytes espera horas. Achado ao testar a etapa 1. Correção: reservar uma das
 threads para arquivos pequenos (até algumas dezenas de MB), ou ordenar a fila por tamanho.
+
+**C3. Salvar trocando o arquivo inteiro virava "(conflito PC)" ou se perdia.** _(Achado e corrigido
+nos testes da etapa 2.)_ Programas que salvam criando o arquivo de novo (`CREATE_ALWAYS`, como o
+`WriteAllText` do .NET e provavelmente emuladores salvando `.srm`) deixam um arquivo comum no lugar
+do placeholder. O app tratava isso como arquivo novo: com data e tamanho iguais aos da nuvem,
+religava sem enviar (o conteúdo novo ficava só no PC, marcado como sincronizado); com tamanho
+diferente, subia como "(conflito PC)". Agora, religar exige o hash igual, e um arquivo comum no
+caminho de um item que estava sincronizado (linha no registro, nuvem sem mudança desde então) vira
+placeholder "alterado" e sobe como alteração do mesmo item.
 
 **Menor** _(corrigido na etapa 1)_: o log escrevia "apagado na nuvem" mesmo quando a exclusão foi pulada por "não está mais no
 acervo".
@@ -489,8 +501,16 @@ você" na interface, com as opções (renomear, manter os dois, desfazer). Isso 
    na abertura (A1), renomear recusado fica na fila (A2), texto do log. A1 testado no Windows movendo
    um arquivo com o app fechado. M8 (arquivos pequenos atrás de envios grandes), achado nos
    testes, também foi corrigido.
-2. **Registro do estado sincronizado** e hash local, preenchidos aos poucos (cada envio,
-   download completo e religar grava a linha). C1, A3, A5 e M7 se resolvem com ele.
+2. **Registro do estado sincronizado** e hash local _(feita em 29/12)_: tabela `synced` no índice,
+   gravada em cada envio (antes de converter), no primeiro download de cada versão, ao religar e ao
+   conferir um renomear; acompanha renomear e apagar. `quickXorHash` calculado no computador
+   (`engine::hash`, conferido contra o OneDrive real no `acervo-cli teste-escrita`); conflito pela
+   `cTag`, que não muda ao renomear, mover ou gravar a data; data do computador no envio. Ler um
+   placeholder para o hash nunca baixa nada (`mount::LocalOnlyFile`). Corrigiu C1, A3, M7 e C3
+   (achado nos testes). A5 depende da identidade de pastas e fica para a etapa 4. Testado no
+   Windows: alterar com a mesma data e tamanho (gravando no lugar e trocando o arquivo inteiro),
+   salvar com tamanho novo (arquivo enviado e arquivo vindo da nuvem), renomear sem reenviar e
+   religar depois de o app parar.
 3. **Planejador puro com testes de tabela** cobrindo a matriz da seção 4; o `writer.rs` é dividido.
 4. **Estado por conta** (A7) e **identidade de pastas** (A6).
 5. **Interface:** lista "precisa de você", apagados recentemente, conflitos.

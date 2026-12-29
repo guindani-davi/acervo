@@ -83,6 +83,22 @@ CREATE TABLE IF NOT EXISTS local_use (
     last_used INTEGER NOT NULL
 ) WITHOUT ROWID;
 
+-- Arquivos que o app sabe estarem iguais no computador e na nuvem: como estavam dos dois lados
+-- na última vez que o app confirmou. Gravado a cada envio (antes de converter o arquivo) e
+-- quando o app confere que nada mudou. Arquivos vindos da nuvem e nunca mexidos não têm linha.
+CREATE TABLE IF NOT EXISTS synced (
+    path_key    TEXT PRIMARY KEY,
+    path        TEXT NOT NULL,
+    account_id  TEXT NOT NULL,
+    item_id     TEXT NOT NULL,
+    size        INTEGER NOT NULL,
+    local_mtime INTEGER,
+    cloud_mtime INTEGER,
+    ctag        TEXT,
+    quick_xor   TEXT,
+    synced_at   INTEGER NOT NULL
+) WITHOUT ROWID;
+
 -- Valores soltos do app (ex.: a última pasta registrada no Windows).
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
@@ -138,6 +154,8 @@ pub struct IndexedItem {
     pub size: u64,
     pub modified_at: Option<String>,
     pub path: String,
+    /// Hash do conteúdo informado pelo OneDrive.
+    pub quick_xor: Option<String>,
 }
 
 /// Números de uma conta no índice.
@@ -211,6 +229,22 @@ pub struct SavedUpload {
     /// Arquivo novo: pasta e nome.
     pub parent_id: Option<String>,
     pub name: Option<String>,
+}
+
+/// Um arquivo igual nos dois lados, como estava na última confirmação.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncedFile {
+    pub path: String,
+    pub account_id: String,
+    pub item_id: String,
+    pub size: u64,
+    /// Data do arquivo no computador.
+    pub local_mtime: Option<i64>,
+    /// Data do item na nuvem (a mesma do blob do placeholder).
+    pub cloud_mtime: Option<i64>,
+    /// Versão do conteúdo na nuvem.
+    pub ctag: Option<String>,
+    pub quick_xor: Option<String>,
 }
 
 pub struct Index {
@@ -515,7 +549,7 @@ impl Index {
                  ORDER BY path_key, account_id"
             ))?;
             let rows = statement
-                .query_map([], |row| Ok((indexed_item(row)?, row.get::<_, String>(7)?)))?;
+                .query_map([], |row| Ok((indexed_item(row)?, row.get::<_, String>(8)?)))?;
             let mut groups: Vec<Vec<IndexedItem>> = Vec::new();
             let mut last_key: Option<String> = None;
             for row in rows {
@@ -811,6 +845,125 @@ impl Index {
         })
     }
 
+    // ---- Estado sincronizado ----
+
+    pub fn record_synced(&self, file: &SyncedFile, at: i64) -> Result<()> {
+        self.with(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO synced (path_key, path, account_id, item_id, size,
+                                                local_mtime, cloud_mtime, ctag, quick_xor, synced_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    key(&file.path),
+                    file.path,
+                    file.account_id,
+                    file.item_id,
+                    file.size as i64,
+                    file.local_mtime,
+                    file.cloud_mtime,
+                    file.ctag,
+                    file.quick_xor,
+                    at
+                ],
+            )
+            .map(drop)
+        })
+    }
+
+    /// Um placeholder vindo da nuvem foi baixado: grava a linha, a não ser que já exista uma do
+    /// mesmo item e da mesma versão (que pode ser mais completa, de um envio).
+    pub fn note_downloaded(&self, file: &SyncedFile, at: i64) -> Result<()> {
+        self.with(|conn| {
+            conn.execute(
+                "INSERT INTO synced (path_key, path, account_id, item_id, size,
+                                     local_mtime, cloud_mtime, ctag, quick_xor, synced_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT (path_key) DO UPDATE SET
+                     path = excluded.path, account_id = excluded.account_id,
+                     item_id = excluded.item_id, size = excluded.size,
+                     local_mtime = excluded.local_mtime, cloud_mtime = excluded.cloud_mtime,
+                     ctag = excluded.ctag, quick_xor = excluded.quick_xor,
+                     synced_at = excluded.synced_at
+                 WHERE synced.account_id <> excluded.account_id
+                    OR synced.item_id <> excluded.item_id
+                    OR synced.cloud_mtime IS NOT excluded.cloud_mtime",
+                params![
+                    key(&file.path),
+                    file.path,
+                    file.account_id,
+                    file.item_id,
+                    file.size as i64,
+                    file.local_mtime,
+                    file.cloud_mtime,
+                    file.ctag,
+                    file.quick_xor,
+                    at
+                ],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn synced(&self, path: &str) -> Result<Option<SyncedFile>> {
+        self.with(|conn| {
+            conn.query_row(
+                "SELECT path, account_id, item_id, size, local_mtime, cloud_mtime, ctag, quick_xor
+                 FROM synced WHERE path_key = ?1",
+                [key(path)],
+                synced_row,
+            )
+            .optional()
+        })
+    }
+
+    /// Um renomear ou mover chegou à nuvem: as linhas de `from` (e de dentro dela, se for pasta)
+    /// passam para `to`.
+    pub fn move_synced(&self, from: &str, to: &str) -> Result<()> {
+        let depth = from.split('/').count();
+        self.with(|conn| {
+            let tx = conn.transaction()?;
+            let rows = synced_under(&tx, from)?;
+            for row in rows {
+                let rest: Vec<&str> = row.path.split('/').skip(depth).collect();
+                let path = if rest.is_empty() {
+                    to.to_owned()
+                } else {
+                    format!("{to}/{}", rest.join("/"))
+                };
+                tx.execute(
+                    "UPDATE synced SET path_key = ?1, path = ?2 WHERE path_key = ?3",
+                    params![key(&path), path, key(&row.path)],
+                )?;
+            }
+            tx.commit()
+        })
+    }
+
+    /// Apagado (o arquivo, ou tudo dentro da pasta).
+    pub fn forget_synced(&self, path: &str) -> Result<()> {
+        self.with(|conn| {
+            let tx = conn.transaction()?;
+            for row in synced_under(&tx, path)? {
+                tx.execute("DELETE FROM synced WHERE path_key = ?1", [key(&row.path)])?;
+            }
+            tx.commit()
+        })
+    }
+
+    /// Tira as linhas de itens que o índice não conhece mais (apagados na nuvem ou fora do
+    /// acervo). Devolve quantas saíram.
+    pub fn prune_synced(&self) -> Result<usize> {
+        self.with(|conn| {
+            conn.execute(
+                "DELETE FROM synced WHERE NOT EXISTS (
+                     SELECT 1 FROM items
+                     WHERE items.account_id = synced.account_id AND items.id = synced.item_id
+                       AND items.path IS NOT NULL)",
+                [],
+            )
+        })
+    }
+
     // ---- Uso dos arquivos no computador (limite do cache) ----
 
     /// O app baixou algo de `path` em `at` (segundos desde 1970).
@@ -856,7 +1009,7 @@ impl Index {
     }
 }
 
-const ITEM_COLUMNS: &str = "account_id, id, name, is_folder, size, modified_at, path";
+const ITEM_COLUMNS: &str = "account_id, id, name, is_folder, size, modified_at, path, quick_xor";
 
 fn indexed_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedItem> {
     Ok(IndexedItem {
@@ -867,6 +1020,7 @@ fn indexed_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedItem> {
         size: row.get::<_, i64>(4)?.max(0) as u64,
         modified_at: row.get(5)?,
         path: row.get(6)?,
+        quick_xor: row.get(7)?,
     })
 }
 
@@ -880,6 +1034,30 @@ fn join(parent: &str, name: &str) -> String {
     } else {
         format!("{parent}/{name}")
     }
+}
+
+fn synced_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncedFile> {
+    Ok(SyncedFile {
+        path: row.get(0)?,
+        account_id: row.get(1)?,
+        item_id: row.get(2)?,
+        size: row.get::<_, i64>(3)?.max(0) as u64,
+        local_mtime: row.get(4)?,
+        cloud_mtime: row.get(5)?,
+        ctag: row.get(6)?,
+        quick_xor: row.get(7)?,
+    })
+}
+
+/// As linhas de `path` e de dentro dele.
+fn synced_under(conn: &Connection, path: &str) -> rusqlite::Result<Vec<SyncedFile>> {
+    let path_key = key(path);
+    let mut statement = conn.prepare(
+        "SELECT path, account_id, item_id, size, local_mtime, cloud_mtime, ctag, quick_xor
+         FROM synced WHERE path_key = ?1 OR substr(path_key, 1, length(?1) + 1) = ?1 || '/'",
+    )?;
+    let rows = statement.query_map([path_key], synced_row)?;
+    rows.collect()
 }
 
 fn parent_of(path: &str) -> &str {
@@ -1240,5 +1418,113 @@ mod tests {
 
         assert_eq!(index.item("A", "f1").unwrap().unwrap().path, "dentro.zip");
         assert!(index.item("A", "f2").unwrap().is_none());
+    }
+
+    fn synced_file(path: &str, item_id: &str) -> SyncedFile {
+        SyncedFile {
+            path: path.to_owned(),
+            account_id: "A".into(),
+            item_id: item_id.into(),
+            size: 10,
+            local_mtime: Some(1),
+            cloud_mtime: Some(2),
+            ctag: Some("c".into()),
+            quick_xor: Some("q".into()),
+        }
+    }
+
+    #[test]
+    fn synced_rows_follow_renames_and_deletes() {
+        let index = Index::open_in_memory().unwrap();
+        for (path, id) in [
+            ("Jogos/snes/a.srm", "1"),
+            ("Jogos/snes/sub/b.srm", "2"),
+            ("Jogos/snes2/c.srm", "3"),
+        ] {
+            index.record_synced(&synced_file(path, id), 0).unwrap();
+        }
+        assert_eq!(
+            index.synced("jogos/SNES/A.srm").unwrap().unwrap().item_id,
+            "1"
+        );
+
+        // Pasta renomeada: o que está dentro vai junto; a vizinha de nome parecido fica.
+        index
+            .move_synced("Jogos/SNES", "Jogos/Super Nintendo")
+            .unwrap();
+        assert!(index.synced("Jogos/snes/a.srm").unwrap().is_none());
+        let moved = index
+            .synced("Jogos/super nintendo/sub/b.srm")
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.path, "Jogos/Super Nintendo/sub/b.srm");
+        assert!(index.synced("Jogos/snes2/c.srm").unwrap().is_some());
+
+        // Arquivo renomeado.
+        index
+            .move_synced("Jogos/snes2/c.srm", "Jogos/snes2/d.srm")
+            .unwrap();
+        assert_eq!(
+            index.synced("Jogos/snes2/d.srm").unwrap().unwrap().item_id,
+            "3"
+        );
+
+        index.forget_synced("Jogos/Super Nintendo").unwrap();
+        assert!(
+            index
+                .synced("Jogos/Super Nintendo/a.srm")
+                .unwrap()
+                .is_none()
+        );
+        assert!(index.synced("Jogos/snes2/d.srm").unwrap().is_some());
+    }
+
+    #[test]
+    fn downloads_do_not_overwrite_a_current_row() {
+        let index = Index::open_in_memory().unwrap();
+        let uploaded = SyncedFile {
+            ctag: Some("c".into()),
+            ..synced_file("a.srm", "1")
+        };
+        index.record_synced(&uploaded, 0).unwrap();
+        // Mesma versão: a linha do envio (com cTag) fica.
+        let downloaded = SyncedFile {
+            ctag: None,
+            local_mtime: Some(2),
+            ..synced_file("a.srm", "1")
+        };
+        index.note_downloaded(&downloaded, 1).unwrap();
+        assert_eq!(index.synced("a.srm").unwrap().unwrap(), uploaded);
+        // Outra versão (a passada da nuvem trocou o placeholder): a linha acompanha.
+        let newer = SyncedFile {
+            cloud_mtime: Some(9),
+            ..downloaded.clone()
+        };
+        index.note_downloaded(&newer, 2).unwrap();
+        assert_eq!(index.synced("a.srm").unwrap().unwrap(), newer);
+        index
+            .note_downloaded(&synced_file("b.srm", "2"), 3)
+            .unwrap();
+        assert!(index.synced("b.srm").unwrap().is_some());
+    }
+
+    #[test]
+    fn synced_rows_of_unknown_items_are_pruned() {
+        let index = Index::open_in_memory().unwrap();
+        index
+            .reset_account("A", "base", DeltaScope::Folder)
+            .unwrap();
+        index
+            .apply("A", &[base("base"), item("f1", "base", "a.zip", false)])
+            .unwrap();
+        index.rebuild_paths("A", "base").unwrap();
+        index.record_synced(&synced_file("a.zip", "f1"), 0).unwrap();
+        index
+            .record_synced(&synced_file("b.zip", "sumiu"), 0)
+            .unwrap();
+
+        assert_eq!(index.prune_synced().unwrap(), 1);
+        assert!(index.synced("a.zip").unwrap().is_some());
+        assert!(index.synced("b.zip").unwrap().is_none());
     }
 }

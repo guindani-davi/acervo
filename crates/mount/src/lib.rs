@@ -13,12 +13,14 @@ mod align;
 mod inflight;
 #[cfg(windows)]
 mod local;
+mod local_only;
 mod readahead;
 #[cfg(windows)]
 mod windows;
 
 pub use align::{AlignedWriter, BLOCK, expand_range};
 pub use inflight::{Inflight, Served, Transfer};
+pub use local_only::LocalOnlyFile;
 pub use readahead::ReadAhead;
 
 /// Um item de uma pasta, para virar placeholder.
@@ -299,6 +301,20 @@ impl MountHandle {
         #[cfg(windows)]
         {
             local::open_stable(&self.path(path))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            Err(MountError::Unsupported)
+        }
+    }
+
+    /// Abre um arquivo para ler só o que já está no disco (conferir o hash): um trecho que falta
+    /// dá erro de leitura em vez de baixar. Como [`Self::open_stable`], recusa se alguém grava.
+    pub fn open_local_only(&self, path: &str) -> Result<LocalOnlyFile, MountError> {
+        #[cfg(windows)]
+        {
+            LocalOnlyFile::open(path, || local::open_stable(&self.path(path)))
         }
         #[cfg(not(windows))]
         {

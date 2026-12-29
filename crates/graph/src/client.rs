@@ -21,7 +21,7 @@ const DELTA_FIELDS: &str =
 
 /// Campos pedidos ao ler um item antes de gravar: os do delta mais a versão (`eTag`).
 const WRITE_FIELDS: &str =
-    "id,name,size,folder,file,lastModifiedDateTime,parentReference,deleted,root,eTag";
+    "id,name,size,folder,file,lastModifiedDateTime,parentReference,deleted,root,eTag,cTag";
 
 /// Maior arquivo enviado numa chamada só; acima disso, sessão de upload em blocos.
 pub const SIMPLE_UPLOAD_MAX: u64 = 4 * 1024 * 1024;
@@ -289,17 +289,36 @@ impl GraphClient {
         .await
     }
 
-    /// Abre uma sessão de upload para um arquivo novo (nunca sobrescreve).
+    /// Grava a data do arquivo no computador (`fileSystemInfo`), para a nuvem mostrar a data real
+    /// e não a do envio. `modified` em RFC 3339.
+    pub async fn set_modified(
+        &self,
+        token: &str,
+        item_id: &str,
+        modified: &str,
+    ) -> Result<DriveItem> {
+        let url = self.url(&item_resource(item_id, ""));
+        let body = serde_json::json!({ "fileSystemInfo": { "lastModifiedDateTime": modified } });
+        self.send_json(|| self.http.patch(url.clone()).bearer_auth(token).json(&body))
+            .await
+    }
+
+    /// Abre uma sessão de upload para um arquivo novo (nunca sobrescreve). Com `modified`, o item
+    /// fica com essa data do computador.
     pub async fn upload_session_new(
         &self,
         token: &str,
         parent_id: &str,
         name: &str,
+        modified: Option<&str>,
     ) -> Result<UploadSession> {
         let url = self.url(&child_resource(parent_id, name, "/createUploadSession"));
-        let body = serde_json::json!({
-            "item": { "@microsoft.graph.conflictBehavior": "fail", "name": name }
-        });
+        let mut item =
+            serde_json::json!({ "@microsoft.graph.conflictBehavior": "fail", "name": name });
+        if let Some(modified) = modified {
+            item["fileSystemInfo"] = serde_json::json!({ "lastModifiedDateTime": modified });
+        }
+        let body = serde_json::json!({ "item": item });
         self.send_json(|| self.http.post(url.clone()).bearer_auth(token).json(&body))
             .await
     }
@@ -310,11 +329,14 @@ impl GraphClient {
         token: &str,
         item_id: &str,
         if_match: Option<&str>,
+        modified: Option<&str>,
     ) -> Result<UploadSession> {
         let url = self.url(&item_resource(item_id, "/createUploadSession"));
-        let body = serde_json::json!({
-            "item": { "@microsoft.graph.conflictBehavior": "replace" }
-        });
+        let mut item = serde_json::json!({ "@microsoft.graph.conflictBehavior": "replace" });
+        if let Some(modified) = modified {
+            item["fileSystemInfo"] = serde_json::json!({ "lastModifiedDateTime": modified });
+        }
+        let body = serde_json::json!({ "item": item });
         self.send_json(|| {
             let request = self.http.post(url.clone()).bearer_auth(token).json(&body);
             match if_match {
@@ -959,7 +981,7 @@ mod tests {
         let client = client_for(&server);
 
         let session = client
-            .upload_session_new("tk", "p1", "grande.bin")
+            .upload_session_new("tk", "p1", "grande.bin", None)
             .await
             .unwrap();
         let first = client
@@ -1009,5 +1031,43 @@ mod tests {
         client.delete_item("tk", "sumiu").await.unwrap();
 
         assert_eq!(moved.parent_id(), Some("p2"));
+    }
+
+    #[tokio::test]
+    async fn sends_the_computer_date_with_uploads() {
+        use wiremock::matchers::body_partial_json;
+        let server = MockServer::start().await;
+        let date = serde_json::json!({ "fileSystemInfo": { "lastModifiedDateTime": "2026-12-29T10:00:00Z" } });
+        Mock::given(method("POST"))
+            .and(path("/v1.0/me/drive/items/p1:/a.bin:/createUploadSession"))
+            .and(body_partial_json(
+                serde_json::json!({ "item": date.clone() }),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uploadUrl": format!("{}/up/s1", server.uri()), "nextExpectedRanges": ["0-"]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/v1.0/me/drive/items/i1"))
+            .and(body_partial_json(date))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "i1", "name": "a.bin", "size": 1, "file": {}, "cTag": "c2"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = client_for(&server);
+
+        client
+            .upload_session_new("tk", "p1", "a.bin", Some("2026-12-29T10:00:00Z"))
+            .await
+            .unwrap();
+        let item = client
+            .set_modified("tk", "i1", "2026-12-29T10:00:00Z")
+            .await
+            .unwrap();
+        assert_eq!(item.c_tag.as_deref(), Some("c2"));
     }
 }

@@ -77,6 +77,9 @@ pub struct DriveItem {
     /// Versão do item, para gravar só se ninguém mudou antes (`If-Match`). O delta não pede.
     #[serde(default, rename = "eTag")]
     pub e_tag: Option<String>,
+    /// Versão do conteúdo: muda quando o conteúdo muda, não ao renomear ou mover.
+    #[serde(default, rename = "cTag")]
+    pub c_tag: Option<String>,
 }
 
 impl DriveItem {

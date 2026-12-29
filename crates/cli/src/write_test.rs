@@ -1,8 +1,10 @@
 //! `acervo-cli teste-escrita`: confere, contra o OneDrive de verdade, as chamadas de escrita que o
 //! app usa (criar pasta, enviar pequeno e em blocos, trocar conteúdo com `If-Match`, conflito de
-//! nome, renomear, mover e apagar). Tudo acontece em `<pasta-base>/_teste-acervo`, que no fim vai
-//! para a lixeira do OneDrive.
+//! nome, renomear, mover e apagar), o hash calculado no computador contra o do OneDrive, a versão
+//! do conteúdo (`cTag`) e a data do computador gravada no item. Tudo acontece em
+//! `<pasta-base>/_teste-acervo`, que no fim vai para a lixeira do OneDrive.
 
+use engine::hash::quick_xor;
 use engine::{AccountService, EngineError};
 use graph::{GraphError, UploadProgress};
 
@@ -84,6 +86,15 @@ pub async fn run(service: &AccountService) -> Result<(), EngineError> {
         format!("{small:?}"),
     );
     let small = small.map_err(graph_error)?;
+    let cloud_hash = small
+        .hashes()
+        .and_then(|hashes| hashes.quick_xor_hash.clone());
+    let local_hash = quick_xor(&b"ola"[..]).ok();
+    report.check(
+        cloud_hash.is_some() && cloud_hash == local_hash,
+        "o hash do computador é igual ao do OneDrive (pequeno)",
+        format!("nuvem {cloud_hash:?}, computador {local_hash:?}"),
+    );
     let duplicate = graph
         .upload_new(&token, &folder.id, "pequeno.txt", b"outro".to_vec())
         .await;
@@ -110,6 +121,33 @@ pub async fn run(service: &AccountService) -> Result<(), EngineError> {
         "troca o conteúdo com If-Match da versão atual",
         format!("{replaced:?}"),
     );
+    let after_replace = graph.item(&token, &small.id).await.map_err(graph_error)?;
+    report.check(
+        after_replace.c_tag.is_some() && after_replace.c_tag != current.c_tag,
+        "trocar o conteúdo muda a cTag",
+        format!(
+            "antes {:?}, depois {:?}",
+            current.c_tag, after_replace.c_tag
+        ),
+    );
+
+    // A data do computador gravada no item (`fileSystemInfo`).
+    let dated = graph
+        .set_modified(&token, &small.id, "2020-01-02T03:04:05Z")
+        .await;
+    report.check(
+        dated
+            .as_ref()
+            .is_ok_and(|item| item.c_tag == after_replace.c_tag),
+        "gravar a data do computador não muda a cTag",
+        format!("{dated:?}"),
+    );
+    if let Ok(dated) = &dated {
+        println!(
+            "  info  data do item depois de gravar 2020-01-02T03:04:05Z: {:?} (antes {:?})",
+            dated.last_modified_date_time, after_replace.last_modified_date_time
+        );
+    }
     let stale = graph
         .upload_replace(&token, &small.id, b"x".to_vec(), old_tag.as_deref())
         .await;
@@ -123,7 +161,12 @@ pub async fn run(service: &AccountService) -> Result<(), EngineError> {
     let size = (CHUNK * 2 + 123_457) as u64;
     let content: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
     let session = graph
-        .upload_session_new(&token, &folder.id, "grande.bin")
+        .upload_session_new(
+            &token,
+            &folder.id,
+            "grande.bin",
+            Some("2021-03-04T05:06:07Z"),
+        )
         .await
         .map_err(graph_error)?;
     let mut offset = 0u64;
@@ -163,8 +206,22 @@ pub async fn run(service: &AccountService) -> Result<(), EngineError> {
         "envia arquivo grande em blocos",
         format!("tamanho {} em vez de {size}", big.size),
     );
+    let big_cloud = graph.item(&token, &big.id).await.map_err(graph_error)?;
+    let cloud_hash = big_cloud
+        .hashes()
+        .and_then(|hashes| hashes.quick_xor_hash.clone());
+    let local_hash = quick_xor(&content[..]).ok();
+    report.check(
+        cloud_hash.is_some() && cloud_hash == local_hash,
+        "o hash do computador é igual ao do OneDrive (grande)",
+        format!("nuvem {cloud_hash:?}, computador {local_hash:?}"),
+    );
+    println!(
+        "  info  data do arquivo enviado com 2021-03-04T05:06:07Z: {:?}",
+        big_cloud.last_modified_date_time
+    );
     let session = graph
-        .upload_session_new(&token, &folder.id, "grande.bin")
+        .upload_session_new(&token, &folder.id, "grande.bin", None)
         .await;
     let mut blocked = matches!(session, Err(GraphError::Conflict(_)));
     if let Ok(session) = &session {
@@ -191,6 +248,15 @@ pub async fn run(service: &AccountService) -> Result<(), EngineError> {
             .is_ok_and(|item| item.name == "renomeado.txt" && item.parent_id() == Some(&*sub.id)),
         "renomeia e move para outra pasta",
         format!("{moved:?}"),
+    );
+    let after_move = graph.item(&token, &small.id).await.map_err(graph_error)?;
+    report.check(
+        after_move.c_tag.is_some() && after_move.c_tag == after_replace.c_tag,
+        "renomear e mover não mudam a cTag",
+        format!(
+            "antes {:?}, depois {:?}",
+            after_replace.c_tag, after_move.c_tag
+        ),
     );
     let renamed_folder = graph
         .move_item(&token, &sub.id, Some("sub renomeada"), None)
