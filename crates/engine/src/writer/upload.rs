@@ -13,6 +13,7 @@ use crate::activity::NewTransfer;
 use crate::dto::TransferDirection;
 use crate::index::SavedUpload;
 use crate::mount_backend::format_rfc3339;
+use crate::plan::{self, NewFileGate};
 use crate::write_rules::{Candidate, RESERVE_BYTES, choose_account};
 
 /// Bloco de upload: múltiplo de 320 KiB, como o OneDrive exige (no máximo 60 MiB). Blocos
@@ -61,11 +62,12 @@ impl WriteService {
         }
     }
 
-    /// Para qual conta vai um arquivo novo nesta pasta.
+    /// Para qual conta vai um arquivo novo nesta pasta. Só contas prontas; se a pasta está mais
+    /// completa numa conta que não está pronta, espera por ela ([`plan::new_file_gate`]).
     pub(super) fn place(&self, running: &Running, dir: &str, size: u64) -> Result<String, Failure> {
         let parts: Vec<&str> = dir.split('/').filter(|part| !part.is_empty()).collect();
-        let mut candidates = Vec::new();
-        let mut last_error = None;
+        let gate = self.gate();
+        let mut accounts = Vec::new();
         for record in self.config.get().accounts {
             if self
                 .index
@@ -88,10 +90,31 @@ impl WriteService {
                     break;
                 }
             }
-            match self.remaining(running, &record.id) {
+            let ready = gate.ready(&record.id);
+            accounts.push((record.id, ready, depth));
+        }
+        let depths: Vec<(bool, usize)> = accounts
+            .iter()
+            .map(|(_, ready, depth)| (*ready, *depth))
+            .collect();
+        let chosen = match plan::new_file_gate(&depths) {
+            NewFileGate::Wait => {
+                let waiting = accounts
+                    .iter()
+                    .find(|(_, ready, _)| !ready)
+                    .map_or("", |(id, _, _)| id.as_str());
+                return Err(Failure::waiting(waiting));
+            }
+            NewFileGate::Choose(chosen) => chosen,
+        };
+        let mut candidates = Vec::new();
+        let mut last_error = None;
+        for index in chosen {
+            let (account_id, _, depth) = &accounts[index];
+            match self.remaining(running, account_id) {
                 Ok(remaining) => candidates.push(Candidate {
-                    account_id: record.id,
-                    depth,
+                    account_id: account_id.clone(),
+                    depth: *depth,
                     remaining,
                 }),
                 Err(error) => last_error = Some(error),

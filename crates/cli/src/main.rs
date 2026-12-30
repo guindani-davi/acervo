@@ -69,13 +69,27 @@ struct Progress;
 impl SyncObserver for Progress {
     fn status_changed(&self, status: &SyncStatus) {
         match &status.state {
-            SyncState::Syncing { items_seen } if *items_seen > 0 => {
-                eprintln!("{}: {items_seen} itens lidos…", status.email)
+            SyncState::Syncing { items_seen, resync } if *items_seen > 0 => {
+                let what = if *resync { " (ressincronizando)" } else { "" };
+                eprintln!("{}: {items_seen} itens lidos{what}…", status.email)
             }
+            SyncState::Syncing { resync: true, .. } => eprintln!(
+                "{}: ressincronizando; os arquivos da conta ficam como estão até o fim…",
+                status.email
+            ),
             SyncState::Syncing { .. } => eprintln!("{}: sincronizando…", status.email),
             SyncState::Idle => eprintln!("{}: em dia", status.email),
             SyncState::NeedsLogin => eprintln!("{}: precisa entrar de novo", status.email),
-            SyncState::BaseMissing => eprintln!("{}: a pasta-base não existe", status.email),
+            SyncState::BaseMissing {
+                moved_to: Some(path),
+            } => eprintln!(
+                "{}: a pasta-base agora está em {path}; os arquivos da conta ficam parados",
+                status.email
+            ),
+            SyncState::BaseMissing { moved_to: None } => eprintln!(
+                "{}: a pasta-base não existe; os arquivos da conta ficam parados",
+                status.email
+            ),
             SyncState::Error { message } => eprintln!("{}: erro: {message}", status.email),
         }
     }

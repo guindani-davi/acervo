@@ -9,11 +9,13 @@
 //! Os testes no fim seguem a matriz de casos de `docs/ANALISE.md` (seção 4): cada caso tem o
 //! nome da linha da matriz.
 
+use std::collections::{HashMap, HashSet};
+
 use graph::DriveItem;
 use mount::{Entry, LocalItem};
 
 use crate::hash;
-use crate::index::{IndexedItem, SyncedFile, WriteOp, WriteOpKind, key};
+use crate::index::{AccountPhase, IndexedItem, SyncedFile, WriteOp, WriteOpKind, key};
 use crate::mount_backend::{decode_blob, decode_blob_full, parse_rfc3339, same_item};
 use crate::write_rules::{needs_confirmation, split_path};
 
@@ -30,6 +32,95 @@ pub fn is_within(path: &str, dir: &str) -> bool {
 /// Espera antes da próxima tentativa de algo que já falhou `attempts` vezes.
 pub fn retry_wait(attempts: u32) -> i64 {
     (RETRY_SECS << attempts.min(7)).min(RETRY_MAX_SECS)
+}
+
+/// Operação de uma conta que ainda não está pronta: olha de novo depois disto, em segundos, sem
+/// contar como falha.
+pub const ACCOUNT_WAIT_SECS: i64 = 30;
+
+// ---- Fase das contas (A7) ----
+
+/// Quais contas podem ter algo apagado, trocado ou enviado por causa do índice. Uma conta que não
+/// está pronta (primeira listagem, ressincronização, pasta-base sumida) tem o índice incompleto:
+/// faltar nele não quer dizer que o item sumiu da nuvem.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountGate {
+    waiting: HashSet<String>,
+}
+
+impl AccountGate {
+    /// `accounts`: as contas conectadas, com a fase de cada uma (sem fase = primeira listagem).
+    pub fn new<'a>(
+        accounts: impl IntoIterator<Item = &'a str>,
+        phases: &HashMap<String, AccountPhase>,
+    ) -> Self {
+        Self {
+            waiting: accounts
+                .into_iter()
+                .filter(|id| phases.get(*id) != Some(&AccountPhase::Ready))
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+
+    /// A conta está pronta. Uma conta desconectada conta como pronta: o que é dela sai da pasta.
+    pub fn ready(&self, account_id: &str) -> bool {
+        !self.waiting.contains(account_id)
+    }
+
+    pub fn all_ready(&self) -> bool {
+        self.waiting.is_empty()
+    }
+
+    /// A passada da nuvem pode tirar ou trocar este item do disco: arquivo de conta pronta, ou
+    /// pasta com todas as contas prontas (uma pasta junta as pastas de mesmo caminho de todas as
+    /// contas, e a que falta no índice pode estar numa conta que ainda não terminou).
+    pub fn settled(&self, item: &LocalItem) -> bool {
+        if item.is_folder {
+            return self.all_ready();
+        }
+        item.placeholder
+            .as_ref()
+            .and_then(|state| decode_blob(&state.blob))
+            .is_none_or(|(account_id, _)| self.ready(&account_id))
+    }
+}
+
+/// Para onde vai um arquivo novo, olhando a fase das contas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewFileGate {
+    /// Escolher entre estas contas (as prontas).
+    Choose(Vec<usize>),
+    /// A pasta do arquivo está mais completa numa conta que não está pronta (ou nenhuma está
+    /// pronta): esperar, em vez de criar a pasta em outra conta e dividir a estrutura.
+    Wait,
+}
+
+/// `depths`: para cada conta com pasta-base, se está pronta e até que profundidade o caminho do
+/// arquivo já existe nela.
+pub fn new_file_gate(depths: &[(bool, usize)]) -> NewFileGate {
+    let best_ready = depths
+        .iter()
+        .filter(|(ready, _)| *ready)
+        .map(|(_, depth)| *depth)
+        .max();
+    let Some(best_ready) = best_ready else {
+        return NewFileGate::Wait;
+    };
+    if depths
+        .iter()
+        .any(|(ready, depth)| !ready && *depth > best_ready)
+    {
+        return NewFileGate::Wait;
+    }
+    NewFileGate::Choose(
+        depths
+            .iter()
+            .enumerate()
+            .filter(|(_, (ready, _))| *ready)
+            .map(|(index, _)| index)
+            .collect(),
+    )
 }
 
 // ---- Estado sincronizado ----
@@ -473,6 +564,8 @@ pub enum FailureKind {
     Retry,
     Conflict,
     Permanent,
+    /// A conta do item não está pronta ([`AccountGate`]).
+    Waiting,
 }
 
 /// O que fazer com uma operação que falhou.
@@ -501,6 +594,12 @@ pub fn op_failure(kind: WriteOpKind, failure: FailureKind, attempts: u32) -> OpF
             rename_again: true,
         },
         FailureKind::Conflict | FailureKind::Permanent => OpFailure::Drop,
+        // O índice da conta está incompleto: espera sem contar como falha nem avisar.
+        FailureKind::Waiting => OpFailure::Retry {
+            wait: ACCOUNT_WAIT_SECS,
+            report: false,
+            rename_again: false,
+        },
         FailureKind::InUse => OpFailure::Retry {
             wait,
             report: false,
@@ -620,7 +719,14 @@ pub enum Reconcile {
 
 /// `target`: o item com esse nome que a pasta deveria ter. `kept`: o destino de um renomear feito
 /// no computador que ainda não chegou à nuvem (o índice não o conhece, e ele seria apagado).
-pub fn reconcile_item(item: &LocalItem, target: Option<&Entry>, kept: bool) -> Reconcile {
+/// `settled`: o item é de conta pronta ([`AccountGate::settled`]); senão o índice pode só estar
+/// incompleto, e nada sai nem muda (A7).
+pub fn reconcile_item(
+    item: &LocalItem,
+    target: Option<&Entry>,
+    kept: bool,
+    settled: bool,
+) -> Reconcile {
     let Some(state) = &item.placeholder else {
         return Reconcile::Leave;
     };
@@ -629,9 +735,13 @@ pub fn reconcile_item(item: &LocalItem, target: Option<&Entry>, kept: bool) -> R
     }
     match (item.is_folder, target) {
         (true, Some(entry)) if entry.is_folder => Reconcile::Recurse,
+        // Uma conta ainda não terminou: a pasta pode ser dela. Dentro, os arquivos das contas
+        // prontas ainda são conferidos.
+        (true, _) if !settled => Reconcile::Recurse,
         (true, _) => Reconcile::RemoveTree,
         // Alterado no computador: não sobrescrever nem apagar.
         (false, _) if !state.in_sync => Reconcile::Leave,
+        (false, _) if !settled => Reconcile::Leave,
         (false, Some(entry)) if !entry.is_folder => {
             let changed = item.size != entry.size
                 || item.modified_unix != entry.modified_unix
@@ -655,11 +765,13 @@ pub enum TreeChild {
     Remove,
 }
 
-pub fn tree_child(item: &LocalItem) -> TreeChild {
+/// `settled`: como em [`reconcile_item`]; arquivo de conta que não está pronta fica.
+pub fn tree_child(item: &LocalItem, settled: bool) -> TreeChild {
     match &item.placeholder {
         None => TreeChild::Keep,
         Some(_) if item.is_folder => TreeChild::Recurse,
         Some(state) if !state.in_sync => TreeChild::Keep,
+        Some(_) if !settled => TreeChild::Keep,
         Some(_) => TreeChild::Remove,
     }
 }
@@ -1610,7 +1722,7 @@ mod tests {
         ];
         for (name, item, target, kept, expected) in cases {
             assert_eq!(
-                reconcile_item(&item, target.as_ref(), kept),
+                reconcile_item(&item, target.as_ref(), kept, true),
                 expected,
                 "{name}"
             );
@@ -1620,20 +1732,132 @@ mod tests {
     #[test]
     fn nuvem_pasta_apagada_com_arquivo_local() {
         assert_eq!(
-            tree_child(&plain("a.srm", 8, T0)),
+            tree_child(&plain("a.srm", 8, T0), true),
             TreeChild::Keep,
             "Arquivo só local fica"
         );
         assert_eq!(
-            tree_child(&ph("a.srm", false, T0, T1, 9, 9)),
+            tree_child(&ph("a.srm", false, T0, T1, 9, 9), true),
             TreeChild::Keep
         );
         assert_eq!(
-            tree_child(&ph("a.zip", true, T0, T0, 8, 0)),
+            tree_child(&ph("a.zip", true, T0, T0, 8, 0), true),
             TreeChild::Remove
         );
-        assert_eq!(tree_child(&folder("sub", true)), TreeChild::Recurse);
-        assert_eq!(tree_child(&folder("sub", false)), TreeChild::Keep);
+        assert_eq!(tree_child(&folder("sub", true), true), TreeChild::Recurse);
+        assert_eq!(tree_child(&folder("sub", false), true), TreeChild::Keep);
+    }
+
+    // ---- A7: contas que não estão prontas ----
+
+    fn gate(phases: &[(&str, AccountPhase)]) -> AccountGate {
+        let phases: HashMap<String, AccountPhase> = phases
+            .iter()
+            .map(|(id, phase)| ((*id).to_owned(), *phase))
+            .collect();
+        AccountGate::new(["a1", "a2"], &phases)
+    }
+
+    #[test]
+    fn conta_que_nao_esta_pronta_nao_perde_nada() {
+        let sync = ph("a.srm", true, T0, T0, 8, 8);
+        let cases = [
+            ("Ressincronizando", AccountPhase::Resync),
+            ("Pasta-base sumida", AccountPhase::BaseMissing),
+            ("Primeira listagem", AccountPhase::First),
+        ];
+        for (name, phase) in cases {
+            let gate = gate(&[("a1", phase), ("a2", AccountPhase::Ready)]);
+            assert!(!gate.ready("a1"), "{name}");
+            assert!(!gate.settled(&sync), "{name}");
+            // O índice da conta está incompleto: o arquivo não sai nem é trocado.
+            assert_eq!(
+                reconcile_item(&sync, None, false, gate.settled(&sync)),
+                Reconcile::Leave,
+                "{name}: apagar"
+            );
+            assert_eq!(
+                reconcile_item(
+                    &sync,
+                    Some(&entry("a.srm", 9, T1)),
+                    false,
+                    gate.settled(&sync)
+                ),
+                Reconcile::Leave,
+                "{name}: alterar"
+            );
+            assert_eq!(
+                tree_child(&sync, gate.settled(&sync)),
+                TreeChild::Keep,
+                "{name}: dentro de pasta apagada"
+            );
+            // A pasta que sumiu do índice pode ser dela: não sai, mas o que é das contas prontas
+            // lá dentro ainda é conferido.
+            let pasta = folder("gb", true);
+            assert_eq!(
+                reconcile_item(&pasta, None, false, gate.settled(&pasta)),
+                Reconcile::Recurse,
+                "{name}: pasta"
+            );
+        }
+
+        // Conta pronta, e conta desconectada (o que é dela sai da pasta).
+        let gate = gate(&[("a1", AccountPhase::Ready), ("a2", AccountPhase::Ready)]);
+        assert!(gate.settled(&sync) && gate.all_ready());
+        assert!(gate.ready("removida"));
+        assert_eq!(
+            reconcile_item(&sync, None, false, gate.settled(&sync)),
+            Reconcile::Remove
+        );
+        // Sem fase gravada = primeira listagem.
+        assert!(!AccountGate::new(["a1"], &HashMap::new()).ready("a1"));
+    }
+
+    #[test]
+    fn arquivo_novo_espera_a_conta_que_tem_a_pasta() {
+        // (pronta, profundidade do caminho já existente)
+        type Case = (&'static str, Vec<(bool, usize)>, NewFileGate);
+        let cases: Vec<Case> = vec![
+            (
+                "Todas prontas",
+                vec![(true, 2), (true, 0)],
+                NewFileGate::Choose(vec![0, 1]),
+            ),
+            (
+                "A pasta só existe na conta ressincronizando",
+                vec![(true, 0), (false, 2)],
+                NewFileGate::Wait,
+            ),
+            (
+                "A conta parada tem menos da pasta",
+                vec![(true, 2), (false, 1)],
+                NewFileGate::Choose(vec![0]),
+            ),
+            (
+                "Empate entre pronta e parada",
+                vec![(true, 1), (false, 1)],
+                NewFileGate::Choose(vec![0]),
+            ),
+            ("Nenhuma pronta", vec![(false, 0)], NewFileGate::Wait),
+            ("Nenhuma conta", vec![], NewFileGate::Wait),
+        ];
+        for (name, depths, expected) in cases {
+            assert_eq!(new_file_gate(&depths), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn operacao_de_conta_parada_espera_sem_virar_problema() {
+        for kind in [WriteOpKind::Rename, WriteOpKind::Delete] {
+            assert_eq!(
+                op_failure(kind, FailureKind::Waiting, 6),
+                OpFailure::Retry {
+                    wait: ACCOUNT_WAIT_SECS,
+                    report: false,
+                    rename_again: false
+                }
+            );
+        }
     }
 
     // ---- Funções que vieram do writer ----

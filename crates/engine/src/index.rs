@@ -22,7 +22,12 @@ CREATE TABLE IF NOT EXISTS sync_state (
     scope        TEXT NOT NULL DEFAULT 'folder',
     delta_link   TEXT,
     pending_link TEXT,
-    last_sync_at INTEGER
+    last_sync_at INTEGER,
+    -- Fase da conta (`AccountPhase`): só a conta pronta pode ter algo apagado ou alterado por
+    -- falta no índice.
+    phase        TEXT NOT NULL DEFAULT 'first',
+    -- Sobe a cada listagem completa recomeçada; itens que a listagem não trouxe saem no fim.
+    generation   INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS items (
@@ -41,6 +46,8 @@ CREATE TABLE IF NOT EXISTS items (
     path        TEXT,
     path_key    TEXT,
     parent_key  TEXT,
+    -- Geração da conta em que o delta trouxe o item pela última vez.
+    seen        INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (account_id, id)
 ) WITHOUT ROWID;
 
@@ -131,11 +138,54 @@ impl DeltaScope {
     }
 }
 
+/// Em que pé está o índice de uma conta. Só uma conta pronta tem o índice completo: nas outras,
+/// faltar no índice não quer dizer que o item sumiu da nuvem, e nada é apagado, trocado ou
+/// enviado por causa disso (A7 em `docs/ANALISE.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AccountPhase {
+    /// A primeira listagem ainda não terminou (ou a conta nunca sincronizou).
+    First,
+    /// Índice completo, atualizado pelo delta.
+    Ready,
+    /// Listagem completa recomeçada (o OneDrive pediu, ou a pasta-base foi recriada). O índice
+    /// continua com os itens de antes até o fim.
+    Resync,
+    /// A pasta-base não foi encontrada na conta. O índice fica como estava.
+    BaseMissing,
+}
+
+impl AccountPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::First => "first",
+            Self::Ready => "ready",
+            Self::Resync => "resync",
+            Self::BaseMissing => "base_missing",
+        }
+    }
+
+    fn parse(text: &str) -> Self {
+        match text {
+            "ready" => Self::Ready,
+            "resync" => Self::Resync,
+            "base_missing" => Self::BaseMissing,
+            _ => Self::First,
+        }
+    }
+
+    /// A listagem da pasta pode mostrar os itens da conta: só a primeira listagem incompleta
+    /// fica de fora (nas outras fases, o índice tem a última versão conhecida).
+    pub fn listable(self) -> bool {
+        self != Self::First
+    }
+}
+
 /// Onde a sincronização de uma conta parou.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncState {
     pub base_item_id: Option<String>,
     pub scope: DeltaScope,
+    pub phase: AccountPhase,
     /// Link para a próxima sincronização incremental.
     pub delta_link: Option<String>,
     /// Página seguinte de uma sincronização interrompida no meio.
@@ -270,6 +320,7 @@ impl Index {
         conn.pragma_update(None, "synchronous", "NORMAL")
             .map_err(index_error)?;
         conn.execute_batch(SCHEMA).map_err(index_error)?;
+        migrate(&conn).map_err(index_error)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -285,7 +336,7 @@ impl Index {
     pub fn sync_state(&self, account_id: &str) -> Result<Option<SyncState>> {
         self.with(|conn| {
             conn.query_row(
-                "SELECT base_item_id, scope, delta_link, pending_link, last_sync_at
+                "SELECT base_item_id, scope, delta_link, pending_link, last_sync_at, phase
                  FROM sync_state WHERE account_id = ?1",
                 [account_id],
                 |row| {
@@ -295,6 +346,7 @@ impl Index {
                         delta_link: row.get(2)?,
                         pending_link: row.get(3)?,
                         last_sync_at: row.get(4)?,
+                        phase: AccountPhase::parse(&row.get::<_, String>(5)?),
                     })
                 },
             )
@@ -302,24 +354,72 @@ impl Index {
         })
     }
 
-    /// Começa do zero: apaga os itens da conta e guarda a pasta-base e o escopo novos.
-    pub fn reset_account(
+    /// A fase de cada conta que já passou pela sincronização. Conta sem linha está na
+    /// [`AccountPhase::First`].
+    pub fn phases(&self) -> Result<HashMap<String, AccountPhase>> {
+        self.with(|conn| {
+            let mut statement = conn.prepare("SELECT account_id, phase FROM sync_state")?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    AccountPhase::parse(&row.get::<_, String>(1)?),
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
+    pub fn phase(&self, account_id: &str) -> Result<AccountPhase> {
+        Ok(self
+            .sync_state(account_id)?
+            .map_or(AccountPhase::First, |state| state.phase))
+    }
+
+    /// Recomeça a listagem completa da conta, com a pasta-base e o escopo dados. Os itens que
+    /// já estão no índice ficam até o fim da listagem ([`Self::save_completed`]): só então sai o
+    /// que ela não trouxe. Devolve a fase: [`AccountPhase::Resync`] se a conta já tinha itens,
+    /// senão [`AccountPhase::First`].
+    pub fn restart_account(
         &self,
         account_id: &str,
         base_item_id: &str,
         scope: DeltaScope,
-    ) -> Result<()> {
+    ) -> Result<AccountPhase> {
         self.with(|conn| {
             let tx = conn.transaction()?;
-            tx.execute("DELETE FROM items WHERE account_id = ?1", [account_id])?;
-            tx.execute(
-                "INSERT INTO sync_state (account_id, base_item_id, scope, delta_link, pending_link, last_sync_at)
-                 VALUES (?1, ?2, ?3, NULL, NULL, NULL)
-                 ON CONFLICT (account_id) DO UPDATE SET base_item_id = ?2, scope = ?3,
-                   delta_link = NULL, pending_link = NULL, last_sync_at = NULL",
-                params![account_id, base_item_id, scope.as_str()],
+            let has_items: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM items WHERE account_id = ?1)",
+                [account_id],
+                |row| row.get(0),
             )?;
-            tx.commit()
+            let phase = if has_items {
+                AccountPhase::Resync
+            } else {
+                AccountPhase::First
+            };
+            tx.execute(
+                "INSERT INTO sync_state (account_id, base_item_id, scope, delta_link, pending_link,
+                                         phase, generation)
+                 VALUES (?1, ?2, ?3, NULL, NULL, ?4, 1)
+                 ON CONFLICT (account_id) DO UPDATE SET base_item_id = ?2, scope = ?3,
+                   delta_link = NULL, pending_link = NULL, phase = ?4,
+                   generation = generation + 1",
+                params![account_id, base_item_id, scope.as_str(), phase.as_str()],
+            )?;
+            tx.commit()?;
+            Ok(phase)
+        })
+    }
+
+    /// Muda só a fase (pasta-base sumida, ou encontrada de novo).
+    pub fn set_phase(&self, account_id: &str, phase: AccountPhase) -> Result<()> {
+        self.with(|conn| {
+            conn.execute(
+                "INSERT INTO sync_state (account_id, phase) VALUES (?1, ?2)
+                 ON CONFLICT (account_id) DO UPDATE SET phase = ?2",
+                params![account_id, phase.as_str()],
+            )
+            .map(drop)
         })
     }
 
@@ -334,14 +434,25 @@ impl Index {
         })
     }
 
-    pub fn save_completed(&self, account_id: &str, delta_link: &str, at: i64) -> Result<()> {
+    /// O delta chegou ao fim: guarda o link da próxima vez e a conta fica pronta. Se a listagem
+    /// completa tinha sido recomeçada, os itens que ela não trouxe saem agora (foram apagados na
+    /// nuvem enquanto o índice estava velho). Devolve quantos saíram.
+    pub fn save_completed(&self, account_id: &str, delta_link: &str, at: i64) -> Result<usize> {
         self.with(|conn| {
-            conn.execute(
-                "UPDATE sync_state SET delta_link = ?2, pending_link = NULL, last_sync_at = ?3
+            let tx = conn.transaction()?;
+            let swept = tx.execute(
+                "DELETE FROM items WHERE account_id = ?1 AND seen <
+                   (SELECT generation FROM sync_state WHERE account_id = ?1)",
+                [account_id],
+            )?;
+            tx.execute(
+                "UPDATE sync_state SET delta_link = ?2, pending_link = NULL, last_sync_at = ?3,
+                   phase = 'ready'
                  WHERE account_id = ?1",
                 params![account_id, delta_link, at],
-            )
-            .map(drop)
+            )?;
+            tx.commit()?;
+            Ok(swept)
         })
     }
 
@@ -362,14 +473,22 @@ impl Index {
     pub fn apply(&self, account_id: &str, items: &[DriveItem]) -> Result<usize> {
         self.with(|conn| {
             let tx = conn.transaction()?;
+            let generation: i64 = tx
+                .query_row(
+                    "SELECT generation FROM sync_state WHERE account_id = ?1",
+                    [account_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
             {
                 let mut upsert = tx.prepare_cached(
                     "INSERT INTO items (account_id, id, parent_id, name, name_folded, is_folder, size,
-                                        modified_at, crc32, sha1, quick_xor)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                                        modified_at, crc32, sha1, quick_xor, seen)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                      ON CONFLICT (account_id, id) DO UPDATE SET
                        parent_id = ?3, name = ?4, name_folded = ?5, is_folder = ?6, size = ?7,
-                       modified_at = ?8, crc32 = ?9, sha1 = ?10, quick_xor = ?11",
+                       modified_at = ?8, crc32 = ?9, sha1 = ?10, quick_xor = ?11, seen = ?12",
                 )?;
                 let mut delete = tx.prepare_cached(
                     "WITH RECURSIVE subtree(id) AS (
@@ -398,6 +517,7 @@ impl Index {
                         hashes.and_then(|hashes| hashes.crc32_hash.as_deref()),
                         hashes.and_then(|hashes| hashes.sha1_hash.as_deref()),
                         hashes.and_then(|hashes| hashes.quick_xor_hash.as_deref()),
+                        generation,
                     ])?;
                 }
             }
@@ -771,6 +891,17 @@ impl Index {
         })
     }
 
+    /// Adia sem contar como falha (a conta do item ainda não está pronta).
+    pub fn postpone_op(&self, id: i64, reason: &str, next_try_at: i64) -> Result<()> {
+        self.with(|conn| {
+            conn.execute(
+                "UPDATE write_ops SET last_error = ?2, next_try_at = ?3 WHERE id = ?1",
+                params![id, reason, next_try_at],
+            )
+            .map(drop)
+        })
+    }
+
     /// Segura (`true`) ou libera (`false`) exclusões em massa.
     pub fn hold_ops(&self, ids: &[i64], held: bool) -> Result<()> {
         self.with(|conn| {
@@ -1024,6 +1155,46 @@ fn indexed_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedItem> {
     })
 }
 
+/// Colunas que chegaram depois da primeira versão do índice. `CREATE TABLE IF NOT EXISTS` não
+/// mexe em tabelas que já existem, então os índices antigos ganham as colunas aqui.
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    if add_column(conn, "sync_state", "phase", "TEXT NOT NULL DEFAULT 'first'")? {
+        // Contas que já tinham terminado uma listagem estão prontas.
+        conn.execute(
+            "UPDATE sync_state SET phase = 'ready' WHERE last_sync_at IS NOT NULL",
+            [],
+        )?;
+    }
+    add_column(
+        conn,
+        "sync_state",
+        "generation",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    add_column(conn, "items", "seen", "INTEGER NOT NULL DEFAULT 0")?;
+    Ok(())
+}
+
+/// Acrescenta a coluna se ela não existe. Devolve se acrescentou.
+fn add_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> rusqlite::Result<bool> {
+    let exists: bool = conn.query_row(
+        &format!("SELECT EXISTS (SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1)"),
+        [column],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+        ))?;
+    }
+    Ok(!exists)
+}
+
 fn index_error(error: rusqlite::Error) -> EngineError {
     EngineError::Index(error.to_string())
 }
@@ -1119,8 +1290,12 @@ mod tests {
 
     fn sample() -> Index {
         let index = Index::open_in_memory().unwrap();
-        index.reset_account("A", "a0", DeltaScope::Folder).unwrap();
-        index.reset_account("B", "b0", DeltaScope::Folder).unwrap();
+        index
+            .restart_account("A", "a0", DeltaScope::Folder)
+            .unwrap();
+        index
+            .restart_account("B", "b0", DeltaScope::Folder)
+            .unwrap();
         // Filho antes do pai, como o delta pode entregar.
         index
             .apply(
@@ -1250,7 +1425,7 @@ mod tests {
     #[test]
     fn items_outside_the_base_folder_are_ignored() {
         let index = Index::open_in_memory().unwrap();
-        index.reset_account("A", "a0", DeltaScope::Drive).unwrap();
+        index.restart_account("A", "a0", DeltaScope::Drive).unwrap();
         index
             .apply(
                 "A",
@@ -1278,18 +1453,111 @@ mod tests {
         assert_eq!(state.pending_link, None);
         assert_eq!(state.last_sync_at, Some(1_700_000_000));
 
-        index.reset_account("A", "novo", DeltaScope::Drive).unwrap();
+        assert_eq!(state.phase, AccountPhase::Ready);
+
+        // Recomeçar não esvazia a conta: os itens ficam até a listagem nova terminar (A7).
+        let phase = index
+            .restart_account("A", "novo", DeltaScope::Drive)
+            .unwrap();
+        assert_eq!(phase, AccountPhase::Resync);
         let state = index.sync_state("A").unwrap().unwrap();
         assert_eq!(state.base_item_id.as_deref(), Some("novo"));
         assert_eq!(state.scope, DeltaScope::Drive);
         assert_eq!(state.delta_link, None);
-        assert!(!index.counts().unwrap().contains_key("A"));
+        assert_eq!(state.phase, AccountPhase::Resync);
+        assert!(index.counts().unwrap().contains_key("A"));
+    }
+
+    #[test]
+    fn resync_keeps_items_until_the_listing_ends_then_drops_the_unseen() {
+        let index = sample();
+        index.save_completed("A", "d1", 1).unwrap();
+        index
+            .restart_account("A", "a0", DeltaScope::Folder)
+            .unwrap();
+
+        // A listagem nova traz tudo menos o filme; no meio dela, o índice ainda tem o filme.
+        index
+            .apply(
+                "A",
+                &[
+                    base("a0"),
+                    item("a1", "a0", "jogos", true),
+                    item("a2", "a1", "snes", true),
+                    item("a3", "a2", "Zelda (USA).7z", false),
+                ],
+            )
+            .unwrap();
+        assert_eq!(index.items_at("filmes").unwrap().len(), 1);
+        assert_eq!(index.phase("A").unwrap(), AccountPhase::Resync);
+
+        let swept = index.save_completed("A", "d2", 2).unwrap();
+
+        assert_eq!(swept, 1);
+        assert!(index.items_at("filmes").unwrap().is_empty());
+        // O da conta A continua (e o da B, com o mesmo nome, nem foi tocado).
+        assert_eq!(
+            index.items_at("jogos/snes/Zelda (USA).7z").unwrap().len(),
+            2
+        );
+        assert_eq!(index.phase("A").unwrap(), AccountPhase::Ready);
+        // Delta incremental: nada sai por não ter vindo.
+        assert_eq!(index.save_completed("A", "d3", 3).unwrap(), 0);
+        assert_eq!(index.items_at("jogos").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn phases_start_as_first_and_base_missing_keeps_items() {
+        let index = sample();
+        assert_eq!(index.phase("A").unwrap(), AccountPhase::First);
+        assert_eq!(index.phase("Z").unwrap(), AccountPhase::First);
+        index.save_completed("A", "d1", 1).unwrap();
+
+        index.set_phase("A", AccountPhase::BaseMissing).unwrap();
+
+        assert_eq!(index.phase("A").unwrap(), AccountPhase::BaseMissing);
+        assert!(index.counts().unwrap().contains_key("A"));
+        let phases = index.phases().unwrap();
+        assert_eq!(phases.get("B"), Some(&AccountPhase::First));
+    }
+
+    #[test]
+    fn old_index_gets_the_new_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("velho.sqlite3");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sync_state (account_id TEXT PRIMARY KEY, base_item_id TEXT,
+                   scope TEXT NOT NULL DEFAULT 'folder', delta_link TEXT, pending_link TEXT,
+                   last_sync_at INTEGER);
+                 INSERT INTO sync_state (account_id, base_item_id, last_sync_at) VALUES ('A', 'a0', 5);
+                 INSERT INTO sync_state (account_id, base_item_id) VALUES ('B', 'b0');
+                 CREATE TABLE items (account_id TEXT NOT NULL, id TEXT NOT NULL, parent_id TEXT,
+                   name TEXT NOT NULL, name_folded TEXT NOT NULL, is_folder INTEGER NOT NULL,
+                   size INTEGER NOT NULL DEFAULT 0, modified_at TEXT, crc32 TEXT, sha1 TEXT,
+                   quick_xor TEXT, path TEXT, path_key TEXT, parent_key TEXT,
+                   PRIMARY KEY (account_id, id)) WITHOUT ROWID;
+                 INSERT INTO items (account_id, id, name, name_folded, is_folder)
+                   VALUES ('A', 'x', 'x', 'x', 0);",
+            )
+            .unwrap();
+        }
+
+        let index = Index::open(&path).unwrap();
+
+        assert_eq!(index.phase("A").unwrap(), AccountPhase::Ready);
+        assert_eq!(index.phase("B").unwrap(), AccountPhase::First);
+        // A geração começa em 0 e o item também: um delta incremental não o tira.
+        assert_eq!(index.save_completed("A", "d", 6).unwrap(), 0);
     }
 
     #[test]
     fn rebuilding_200k_items_is_fast_enough() {
         let index = Index::open_in_memory().unwrap();
-        index.reset_account("A", "a0", DeltaScope::Folder).unwrap();
+        index
+            .restart_account("A", "a0", DeltaScope::Folder)
+            .unwrap();
         let mut items = vec![base("a0")];
         for folder in 0..200 {
             items.push(item(
@@ -1403,7 +1671,9 @@ mod tests {
     #[test]
     fn items_outside_the_base_folder_are_unknown() {
         let index = Index::open_in_memory().unwrap();
-        index.reset_account("A", "base", DeltaScope::Drive).unwrap();
+        index
+            .restart_account("A", "base", DeltaScope::Drive)
+            .unwrap();
         index
             .apply(
                 "A",
@@ -1512,7 +1782,7 @@ mod tests {
     fn synced_rows_of_unknown_items_are_pruned() {
         let index = Index::open_in_memory().unwrap();
         index
-            .reset_account("A", "base", DeltaScope::Folder)
+            .restart_account("A", "base", DeltaScope::Folder)
             .unwrap();
         index
             .apply("A", &[base("base"), item("f1", "base", "a.zip", false)])

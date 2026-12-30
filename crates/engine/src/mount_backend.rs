@@ -16,6 +16,7 @@ use crate::cache::CacheService;
 use crate::config::ConfigStore;
 use crate::error::EngineError;
 use crate::index::{Index, key};
+use crate::plan::AccountGate;
 
 /// Quanto tempo um link de download é reaproveitado (a Microsoft dá cerca de uma hora).
 const LINK_TTL: Duration = Duration::from_secs(30 * 60);
@@ -76,6 +77,21 @@ pub fn decode_blob_full(blob: &[u8]) -> Option<(String, String, Option<i64>)> {
 
 pub fn decode_blob(blob: &[u8]) -> Option<(String, String)> {
     decode_blob_full(blob).map(|(account, item, _)| (account, item))
+}
+
+/// Quais contas conectadas estão prontas, segundo o índice.
+pub fn account_gate(config: &ConfigStore, index: &Index) -> AccountGate {
+    let accounts: Vec<String> = config
+        .get()
+        .accounts
+        .into_iter()
+        .map(|record| record.id)
+        .collect();
+    let phases = index.phases().unwrap_or_else(|error| {
+        tracing::warn!(%error, "fase das contas não lida; nenhuma conta conta como pronta");
+        HashMap::new()
+    });
+    AccountGate::new(accounts.iter().map(String::as_str), &phases)
 }
 
 /// Os dois blobs apontam para o mesmo item da nuvem (a versão guardada não conta).
@@ -176,6 +192,12 @@ impl LibraryBackend {
     pub fn with_writer(mut self, writer: Arc<crate::writer::WriteService>) -> Self {
         self.writer = Some(writer);
         self
+    }
+
+    /// Quais contas estão prontas agora ([`AccountGate`]). Se o índice falhar, nenhuma conta
+    /// conectada conta como pronta: a passada da nuvem não mexe em nada.
+    pub fn account_gate(&self) -> AccountGate {
+        account_gate(&self.config, &self.index)
     }
 
     /// O caminho é destino de um renomear que ainda não chegou à nuvem.
@@ -395,29 +417,25 @@ impl Backend for LibraryBackend {
             .map(|record| record.id)
             .collect();
         // O Windows guarda a resposta de cada pasta. Enquanto o índice não tem nada que preste
-        // (nenhuma conta sincronizada, ou a primeira sincronização de alguma ainda no meio), a
-        // listagem falha: o Explorer mostra um erro e pergunta de novo depois, em vez de guardar
-        // a pasta como vazia.
-        let mut any_ready = false;
-        for account in &known {
-            let state = self
-                .index
-                .sync_state(account)
-                .map_err(|error| BackendError::Other(error.to_string()))?;
-            match state {
-                Some(state) if state.last_sync_at.is_none() => {
-                    return Err(BackendError::Network(
-                        "o índice ainda está sendo montado; tente de novo em alguns minutos".into(),
-                    ));
-                }
-                Some(_) => any_ready = true,
-                None => {}
-            }
-        }
-        if !any_ready {
-            return Err(BackendError::Network(
-                "nenhuma conta sincronizada ainda; conecte as contas no Acervo".into(),
-            ));
+        // (nenhuma conta terminou a primeira listagem), a listagem falha: o Explorer mostra um
+        // erro e pergunta de novo depois, em vez de guardar a pasta como vazia. Uma conta ainda
+        // na primeira listagem fica de fora; quando ela termina, as pastas abertas são
+        // reativadas e os itens dela aparecem. Nas outras fases (ressincronizando, sem
+        // pasta-base), o índice tem a última versão conhecida e continua valendo.
+        let phases = self
+            .index
+            .phases()
+            .map_err(|error| BackendError::Other(error.to_string()))?;
+        let known: Vec<String> = known
+            .into_iter()
+            .filter(|id| phases.get(id).is_some_and(|phase| phase.listable()))
+            .collect();
+        if known.is_empty() {
+            return Err(BackendError::Network(if phases.is_empty() {
+                "nenhuma conta sincronizada ainda; conecte as contas no Acervo".into()
+            } else {
+                "o índice ainda está sendo montado; tente de novo em alguns minutos".into()
+            }));
         }
         let rows = self
             .index
@@ -721,8 +739,12 @@ mod tests {
             .await;
 
         let index = Arc::new(Index::open_in_memory().unwrap());
-        index.reset_account("A", "a0", DeltaScope::Folder).unwrap();
-        index.reset_account("B", "b0", DeltaScope::Folder).unwrap();
+        index
+            .restart_account("A", "a0", DeltaScope::Folder)
+            .unwrap();
+        index
+            .restart_account("B", "b0", DeltaScope::Folder)
+            .unwrap();
         index
             .apply(
                 "A",
@@ -827,19 +849,63 @@ mod tests {
         assert_eq!(games[0].modified_unix, Some(1_795_199_400));
     }
 
+    async fn list(h: &Harness, dir: &'static str) -> Result<Vec<Entry>, BackendError> {
+        let backend = h.backend.clone();
+        tokio::task::spawn_blocking(move || backend.list(dir))
+            .await
+            .unwrap()
+    }
+
+    fn names(entries: &[Entry]) -> Vec<&str> {
+        entries.iter().map(|entry| entry.name.as_str()).collect()
+    }
+
+    /// Uma conta na primeira listagem fica de fora; as outras aparecem. Só sem nenhuma conta
+    /// pronta a listagem falha (o Windows guardaria a pasta vazia).
     #[tokio::test(flavor = "multi_thread")]
-    async fn listing_waits_for_the_first_sync() {
+    async fn listing_leaves_out_an_account_still_on_its_first_sync() {
+        let h = harness().await;
+        h.backend.index.remove_account("B").unwrap();
+        h.backend
+            .index
+            .restart_account("B", "b0", DeltaScope::Folder)
+            .unwrap();
+
+        let games = list(&h, "jogos").await.unwrap();
+        assert_eq!(names(&games), ["Zelda.7z"]);
+
+        h.backend.index.remove_account("A").unwrap();
+        h.backend
+            .index
+            .restart_account("A", "a0", DeltaScope::Folder)
+            .unwrap();
+        assert!(matches!(list(&h, "").await, Err(BackendError::Network(_))));
+    }
+
+    /// A7: ressincronizando ou sem a pasta-base, a conta continua na listagem com o que o
+    /// índice já tinha.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn listing_keeps_an_account_that_is_resyncing_or_without_base() {
         let h = harness().await;
         h.backend
             .index
-            .reset_account("B", "b0", DeltaScope::Folder)
+            .restart_account("B", "b0", DeltaScope::Folder)
             .unwrap();
-        let backend = h.backend.clone();
-        let result = tokio::task::spawn_blocking(move || backend.list(""))
-            .await
-            .unwrap();
+        assert_eq!(
+            names(&list(&h, "jogos").await.unwrap()),
+            ["Zelda.7z", "Metroid.7z"]
+        );
 
-        assert!(matches!(result, Err(BackendError::Network(_))));
+        h.backend
+            .index
+            .set_phase("B", crate::index::AccountPhase::BaseMissing)
+            .unwrap();
+        assert_eq!(
+            names(&list(&h, "jogos").await.unwrap()),
+            ["Zelda.7z", "Metroid.7z"]
+        );
+        let gate = h.backend.account_gate();
+        assert!(gate.ready("A") && !gate.ready("B"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

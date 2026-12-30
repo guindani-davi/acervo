@@ -98,6 +98,19 @@ impl DriveItem {
     pub fn hashes(&self) -> Option<&Hashes> {
         self.file.as_ref()?.hashes.as_ref()
     }
+
+    /// Caminho do item a partir da raiz do OneDrive (`Pasta/Item`), quando o pai veio com o
+    /// caminho (ao ler um item; o delta não manda).
+    pub fn drive_path(&self) -> Option<String> {
+        let parent = self.parent_reference.as_ref()?.path.as_deref()?;
+        let parent = parent.split_once("root:")?.1.trim_matches('/');
+        let parent = percent_encoding::percent_decode_str(parent).decode_utf8_lossy();
+        Some(if parent.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{parent}/{}", self.name)
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -135,6 +148,9 @@ pub struct ParentReference {
     pub id: Option<String>,
     #[serde(default)]
     pub drive_id: Option<String>,
+    /// Caminho do pai, como `/drive/root:/Pasta`. O delta não manda; ler um item manda.
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 /// Uma página do delta: os itens que mudaram e o link para continuar (`next_link`) ou, na
@@ -192,4 +208,29 @@ pub(crate) struct ApiErrorDetail {
     pub code: String,
     #[serde(default)]
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drive_path_comes_from_the_parent_path() {
+        let item = |parent: serde_json::Value| -> DriveItem {
+            serde_json::from_value(serde_json::json!({
+                "id": "b0", "name": "Acervo velho", "parentReference": parent
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            item(serde_json::json!({ "path": "/drive/root:" })).drive_path(),
+            Some("Acervo velho".into())
+        );
+        assert_eq!(
+            item(serde_json::json!({ "path": "/drive/root:/Pastas%20antigas" })).drive_path(),
+            Some("Pastas antigas/Acervo velho".into())
+        );
+        // O delta não manda o caminho do pai.
+        assert_eq!(item(serde_json::json!({ "id": "root" })).drive_path(), None);
+    }
 }

@@ -17,6 +17,9 @@ pub(super) enum Failure {
     Conflict(String),
     /// Não adianta repetir sem a pessoa mudar algo (sem espaço, item sumiu...).
     Permanent(String),
+    /// A conta do item não está pronta (ressincronizando, sem pasta-base): espera, sem ser
+    /// falha (A7).
+    Waiting(String),
 }
 
 impl Failure {
@@ -27,16 +30,25 @@ impl Failure {
             Self::Retry(_) => FailureKind::Retry,
             Self::Conflict(_) => FailureKind::Conflict,
             Self::Permanent(_) => FailureKind::Permanent,
+            Self::Waiting(_) => FailureKind::Waiting,
         }
     }
 
     pub(super) fn message(&self) -> String {
         match self {
             Self::InUse => "o arquivo está em uso".into(),
-            Self::Retry(message) | Self::Conflict(message) | Self::Permanent(message) => {
-                message.clone()
-            }
+            Self::Retry(message)
+            | Self::Conflict(message)
+            | Self::Permanent(message)
+            | Self::Waiting(message) => message.clone(),
         }
+    }
+
+    /// A conta não está pronta.
+    pub(super) fn waiting(account_id: &str) -> Self {
+        Self::Waiting(format!(
+            "esperando a conta {account_id} terminar de sincronizar"
+        ))
     }
 }
 

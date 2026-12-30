@@ -23,14 +23,16 @@ export class SyncStateLabel {
   protected readonly text = computed(() => {
     const { state, lastSyncAt } = this.status();
     switch (state.kind) {
-      case 'syncing':
+      case 'syncing': {
+        const verb = state.resync ? 'Ressincronizando' : 'Sincronizando';
         return state.itemsSeen > 0
-          ? `Sincronizando · ${formatNumber(state.itemsSeen, this.locale)} itens lidos`
-          : 'Sincronizando';
+          ? `${verb} · ${formatNumber(state.itemsSeen, this.locale)} itens lidos`
+          : verb;
+      }
       case 'needsLogin':
         return 'Acesso expirado';
       case 'baseMissing':
-        return 'Sem a pasta Acervo';
+        return state.movedTo === null ? 'Sem a pasta Acervo' : 'Pasta Acervo renomeada';
       case 'error':
         return state.message;
       case 'idle':

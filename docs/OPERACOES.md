@@ -67,6 +67,9 @@ fechar e abrir de novo, ou se a pasta não conectou.
 | Arquivo renomeado ou movido | O antigo sai e o novo aparece; se estava baixado, volta a ficar só na nuvem no lugar novo |
 | Arquivo alterado | O placeholder é trocado pela versão nova (a cópia local é descartada) se estava sincronizado; se foi alterado no PC, fica e vira "(conflito PC)" ao subir |
 | Mudanças dentro de uma pasta criada no PC | Essa pasta é comum (não é do Acervo): a passada das mudanças da nuvem não entra nela |
+| O OneDrive pede uma ressincronização da conta | O índice da conta é lido de novo sem ser esvaziado: tudo continua na pasta e só o que a listagem completa não trouxe sai no fim. Enquanto isso, renomear, apagar e alterar arquivos dessa conta esperam |
+| A pasta `Acervo` de uma conta é renomeada, movida ou apagada | Os arquivos da conta ficam na pasta, como estavam; a tela Início diz onde a pasta está agora. Nada dessa conta sobe, muda ou sai da nuvem até a pasta voltar à raiz com o nome `Acervo` |
+| Uma conta nova entra (primeira listagem) | As outras contas continuam na pasta; os itens da nova aparecem quando a listagem termina |
 
 ## Cuidados
 

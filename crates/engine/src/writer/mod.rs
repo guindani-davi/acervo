@@ -36,8 +36,8 @@ use crate::activity::ActivityLog;
 use crate::config::ConfigStore;
 use crate::dto::{HeldDelete, WriteProblem, WriteStatus};
 use crate::index::{Index, NewWriteOp, SyncedFile, WriteOp, WriteOpKind, key};
-use crate::mount_backend::{FOLDER_BLOB, decode_blob, encode_blob, parse_rfc3339};
-use crate::plan::{RETRY_SECS, is_within};
+use crate::mount_backend::{FOLDER_BLOB, account_gate, decode_blob, encode_blob, parse_rfc3339};
+use crate::plan::{ACCOUNT_WAIT_SECS, AccountGate, RETRY_SECS, is_within};
 use crate::sync::SyncObserver;
 use crate::write_rules::{IgnoreList, split_path};
 
@@ -317,6 +317,23 @@ impl WriteService {
 
     fn ignore_list(&self) -> IgnoreList {
         IgnoreList::new(&self.config.get().ignore_patterns())
+    }
+
+    /// Quais contas estão prontas: as outras não têm nada enviado, movido nem apagado (A7).
+    fn gate(&self) -> AccountGate {
+        account_gate(&self.config, &self.index)
+    }
+
+    /// Falha com [`Failure::Waiting`] se alguma das contas não está pronta.
+    fn require_ready<'a>(
+        &self,
+        accounts: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), Failure> {
+        let gate = self.gate();
+        match accounts.into_iter().find(|account| !gate.ready(account)) {
+            Some(account) => Err(Failure::waiting(account)),
+            None => Ok(()),
+        }
     }
 
     /// Algo mudou no disco. Só anota: quem decide é a thread da escrita, depois de o arquivo
@@ -688,6 +705,10 @@ impl WriteService {
         match result {
             Ok(()) => self.solved(&path),
             Err(Failure::InUse) => self.retry_path(&path, BUSY_WAIT),
+            Err(Failure::Waiting(message)) => {
+                tracing::debug!(caminho = %path, motivo = %message, "envio espera a conta");
+                self.retry_path(&path, Duration::from_secs(ACCOUNT_WAIT_SECS as u64));
+            }
             Err(Failure::Retry(message)) => {
                 self.problem(&path, message);
                 self.retry_path(&path, Duration::from_secs(RETRY_SECS as u64 * 2));

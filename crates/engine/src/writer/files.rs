@@ -246,13 +246,15 @@ impl WriteService {
         path: &str,
         local: &LocalItem,
     ) -> Outcome {
-        if self.adopt_move(running, path, local)? {
-            return Ok(());
-        }
         let state = local.placeholder.as_ref().expect("placeholder");
         let Some((account_id, item_id, base)) = decode_blob_full(&state.blob) else {
             return Ok(());
         };
+        // A alteração fica no disco e sobe quando a conta estiver pronta (A7).
+        self.require_ready([account_id.as_str()])?;
+        if self.adopt_move(running, path, local)? {
+            return Ok(());
+        }
         let row = self.synced_for(path, local)?;
         if plan::changed_is_partial(local, row.as_ref()) {
             tracing::debug!(

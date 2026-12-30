@@ -13,7 +13,7 @@ use crate::accounts::AccountService;
 use crate::config::{AccountRecord, ConfigStore};
 use crate::dto::{SyncState, SyncStatus};
 use crate::error::{EngineError, Result};
-use crate::index::{DeltaScope, Index};
+use crate::index::{AccountPhase, DeltaScope, Index};
 
 /// Quem quer saber do andamento (a interface, pelo app).
 pub trait SyncObserver: Send + Sync {
@@ -57,7 +57,7 @@ pub struct SyncService {
 /// Resultado de uma conta, para decidir o estado final.
 enum Outcome {
     Done,
-    BaseMissing,
+    BaseMissing { moved_to: Option<String> },
 }
 
 impl SyncService {
@@ -139,10 +139,20 @@ impl SyncService {
         if !self.running.lock().expect("lock").insert(record.id.clone()) {
             return;
         }
-        self.set_state(record, SyncState::Syncing { items_seen: 0 });
+        let resync = self
+            .index
+            .phase(&record.id)
+            .is_ok_and(|phase| phase == AccountPhase::Resync);
+        self.set_state(
+            record,
+            SyncState::Syncing {
+                items_seen: 0,
+                resync,
+            },
+        );
         let state = match self.run_delta(record).await {
             Ok(Outcome::Done) => SyncState::Idle,
-            Ok(Outcome::BaseMissing) => SyncState::BaseMissing,
+            Ok(Outcome::BaseMissing { moved_to }) => SyncState::BaseMissing { moved_to },
             Err(EngineError::NeedsLogin) => SyncState::NeedsLogin,
             Err(error) => {
                 tracing::warn!(account = %record.email, %error, "sincronização falhou");
@@ -161,14 +171,13 @@ impl SyncService {
         let base = match graph.item_by_path(&token, &record.base_folder).await {
             Ok(base) => base,
             Err(GraphError::NotFound(_)) => {
-                // Sem pasta-base, nada desta conta entra no acervo.
-                self.blocking({
-                    let id = record.id.clone();
-                    move |index| index.remove_account(&id)
-                })
-                .await?;
-                self.observer.library_changed();
-                return Ok(Outcome::BaseMissing);
+                // A conta não sai do índice: os arquivos dela ficam na pasta, e a passada da
+                // nuvem e a escrita não mexem neles até a pasta-base voltar (A7).
+                let moved_to = self.base_moved_to(&token, record).await;
+                self.index
+                    .set_phase(&record.id, AccountPhase::BaseMissing)?;
+                tracing::warn!(account = %record.email, novo_caminho = ?moved_to, "pasta-base não encontrada; a conta fica parada");
+                return Ok(Outcome::BaseMissing { moved_to });
             }
             Err(error) => return Err(error.into()),
         };
@@ -179,10 +188,26 @@ impl SyncService {
             .and_then(|state| state.base_item_id.as_deref())
             != Some(base.id.as_str())
         {
-            // Primeira vez, ou a pasta-base foi recriada: começa do zero.
-            self.index
-                .reset_account(&record.id, &base.id, DeltaScope::Folder)?;
+            // Primeira vez, ou a pasta-base foi recriada: lista tudo de novo, sem esvaziar o
+            // índice antes.
+            let phase = self
+                .index
+                .restart_account(&record.id, &base.id, DeltaScope::Folder)?;
+            self.note_restart(record, phase);
             state = self.index.sync_state(&record.id)?;
+        } else if let Some(found) = state
+            .as_mut()
+            .filter(|state| state.phase == AccountPhase::BaseMissing)
+        {
+            // A mesma pasta-base voltou: o índice da conta continua valendo.
+            let phase = if found.delta_link.is_some() {
+                AccountPhase::Ready
+            } else {
+                AccountPhase::Resync
+            };
+            self.index.set_phase(&record.id, phase)?;
+            found.phase = phase;
+            tracing::info!(account = %record.email, "pasta-base encontrada de novo");
         }
         let state = state.expect("estado criado acima");
         let mut scope = state.scope;
@@ -205,7 +230,8 @@ impl SyncService {
                 Ok(page) => page,
                 Err(GraphError::ResyncRequired) if !resynced => {
                     resynced = true;
-                    self.index.reset_account(&record.id, &base.id, scope)?;
+                    let phase = self.index.restart_account(&record.id, &base.id, scope)?;
+                    self.note_restart(record, phase);
                     url = start_url(&graph, scope, &base.id);
                     fresh_start = true;
                     continue;
@@ -219,7 +245,8 @@ impl SyncService {
                     // A conta não aceitou delta de pasta: usa o do OneDrive inteiro.
                     tracing::info!(account = %record.email, status, "delta de pasta recusado; usando o do OneDrive inteiro");
                     scope = DeltaScope::Drive;
-                    self.index.reset_account(&record.id, &base.id, scope)?;
+                    let phase = self.index.restart_account(&record.id, &base.id, scope)?;
+                    self.note_restart(record, phase);
                     url = start_url(&graph, scope, &base.id);
                     continue;
                 }
@@ -236,7 +263,17 @@ impl SyncService {
                 })
                 .await?;
             if seen / PROGRESS_EVERY != (seen - count as u64) / PROGRESS_EVERY {
-                self.set_state(record, SyncState::Syncing { items_seen: seen });
+                let resync = self
+                    .index
+                    .phase(&record.id)
+                    .is_ok_and(|phase| phase == AccountPhase::Resync);
+                self.set_state(
+                    record,
+                    SyncState::Syncing {
+                        items_seen: seen,
+                        resync,
+                    },
+                );
             }
 
             if let Some(next) = page.next_link {
@@ -251,13 +288,49 @@ impl SyncService {
                     move |index| index.rebuild_paths(&id, &base_id)
                 })
                 .await?;
-                self.observer.library_changed();
             }
             let delta_link = page.delta_link.ok_or_else(|| {
                 EngineError::Graph(GraphError::Login("o delta terminou sem link".into()))
             })?;
-            self.index.save_completed(&record.id, &delta_link, now())?;
+            let was = self.index.phase(&record.id)?;
+            // Fim da listagem: a conta fica pronta, e o que uma listagem recomeçada não trouxe
+            // sai do índice só agora.
+            let swept = self
+                .blocking({
+                    let id = record.id.clone();
+                    move |index| index.save_completed(&id, &delta_link, now())
+                })
+                .await?;
+            if swept > 0 {
+                tracing::info!(account = %record.email, itens = swept, "itens que sumiram da nuvem saíram do índice");
+            }
+            if changed > 0 || swept > 0 || was != AccountPhase::Ready {
+                self.observer.library_changed();
+            }
             return Ok(Outcome::Done);
+        }
+    }
+
+    /// A pasta-base sumiu do caminho configurado: se o mesmo item ainda existe em outro lugar
+    /// (renomeado ou movido pelo site), devolve o caminho novo, para o aviso dizer isso.
+    async fn base_moved_to(&self, token: &str, record: &AccountRecord) -> Option<String> {
+        let base_id = self.index.base_item_id(&record.id).ok()??;
+        match self.accounts.graph().item(token, &base_id).await {
+            Ok(item) if !item.is_deleted() => item.drive_path(),
+            _ => None,
+        }
+    }
+
+    fn note_restart(&self, record: &AccountRecord, phase: AccountPhase) {
+        if phase == AccountPhase::Resync {
+            tracing::info!(account = %record.email, "listagem completa recomeçada; os arquivos da conta ficam como estão até o fim");
+            self.set_state(
+                record,
+                SyncState::Syncing {
+                    items_seen: 0,
+                    resync: true,
+                },
+            );
         }
     }
 
@@ -585,8 +658,154 @@ mod tests {
 
         h.sync.sync_account(&h.record()).await;
 
-        assert_eq!(h.sync.statuses()[0].state, SyncState::BaseMissing);
+        assert_eq!(
+            h.sync.statuses()[0].state,
+            SyncState::BaseMissing { moved_to: None }
+        );
         let states = h.recorder.states.lock().unwrap().clone();
-        assert_eq!(states.first(), Some(&SyncState::Syncing { items_seen: 0 }));
+        assert_eq!(
+            states.first(),
+            Some(&SyncState::Syncing {
+                items_seen: 0,
+                resync: false
+            })
+        );
+    }
+
+    /// A7: a pasta-base renomeada pelo site não tira os arquivos da conta; o aviso diz o nome
+    /// novo, e a mesma pasta de volta faz a conta seguir de onde estava.
+    #[tokio::test]
+    async fn renamed_base_folder_keeps_the_account_and_says_where_it_went() {
+        let h = harness().await;
+        h.mock_base("b0").await;
+        h.mock_delta(
+            "me/drive/items/b0/delta",
+            None,
+            200,
+            serde_json::json!({ "value": [folder("j", "b0", "jogos")], "@odata.deltaLink": h.link("d1") }),
+        )
+        .await;
+        h.sync.sync_account(&h.record()).await;
+        h.server.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/consumers/oauth2/v2.0/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "at", "refresh_token": "rt", "expires_in": 3600
+            })))
+            .mount(&h.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/me/drive/root:/Acervo:"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": { "code": "itemNotFound", "message": "x" }
+            })))
+            .mount(&h.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/me/drive/items/b0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "b0", "name": "Acervo velho", "folder": {},
+                "parentReference": { "id": "root", "path": "/drive/root:" }
+            })))
+            .mount(&h.server)
+            .await;
+
+        h.sync.sync_account(&h.record()).await;
+
+        assert_eq!(
+            h.sync.statuses()[0].state,
+            SyncState::BaseMissing {
+                moved_to: Some("Acervo velho".into())
+            }
+        );
+        assert_eq!(h.root_names(), ["jogos"]);
+        assert_eq!(h.sync.index.phase("u1").unwrap(), AccountPhase::BaseMissing);
+
+        // O nome voltou: segue pelo mesmo link, sem listar tudo de novo.
+        h.server.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/consumers/oauth2/v2.0/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "at", "refresh_token": "rt", "expires_in": 3600
+            })))
+            .mount(&h.server)
+            .await;
+        h.mock_base("b0").await;
+        h.mock_delta(
+            "delta-next",
+            Some("d1"),
+            200,
+            serde_json::json!({ "value": [], "@odata.deltaLink": h.link("d2") }),
+        )
+        .await;
+        h.sync.sync_account(&h.record()).await;
+
+        assert_eq!(h.sync.statuses()[0].state, SyncState::Idle);
+        assert_eq!(h.sync.index.phase("u1").unwrap(), AccountPhase::Ready);
+        assert_eq!(h.root_names(), ["jogos"]);
+    }
+
+    /// A7: durante a ressincronização pedida pelo OneDrive, o índice continua com os itens de
+    /// antes; no fim, só sai o que a listagem nova não trouxe.
+    #[tokio::test]
+    async fn resync_keeps_the_old_items_until_the_end() {
+        let h = harness().await;
+        h.mock_base("b0").await;
+        h.mock_delta(
+            "me/drive/items/b0/delta",
+            None,
+            200,
+            serde_json::json!({
+                "value": [folder("j", "b0", "jogos"), folder("l", "b0", "livros")],
+                "@odata.deltaLink": h.link("d1")
+            }),
+        )
+        .await;
+        h.sync.sync_account(&h.record()).await;
+
+        h.mock_delta(
+            "delta-next",
+            Some("d1"),
+            410,
+            serde_json::json!({ "error": { "code": "resyncRequired" } }),
+        )
+        .await;
+        // Primeira página da listagem nova: ainda falta o resto.
+        h.mock_delta(
+            "me/drive/items/b0/delta",
+            None,
+            200,
+            serde_json::json!({ "value": [folder("j", "b0", "jogos")], "@odata.nextLink": h.link("p2") }),
+        )
+        .await;
+        h.mock_delta(
+            "delta-next",
+            Some("p2"),
+            400,
+            serde_json::json!({ "error": { "code": "invalidRequest", "message": "falhou" } }),
+        )
+        .await;
+        h.sync.sync_account(&h.record()).await;
+
+        // Parou no meio: nada sumiu, e a conta não está pronta.
+        assert_eq!(h.root_names(), ["jogos", "livros"]);
+        assert_eq!(h.sync.index.phase("u1").unwrap(), AccountPhase::Resync);
+
+        h.mock_delta(
+            "delta-next",
+            Some("p2"),
+            200,
+            serde_json::json!({ "value": [folder("f", "b0", "filmes")], "@odata.deltaLink": h.link("d2") }),
+        )
+        .await;
+        h.sync.sync_account(&h.record()).await;
+
+        assert_eq!(h.root_names(), ["filmes", "jogos"]);
+        assert_eq!(h.sync.index.phase("u1").unwrap(), AccountPhase::Ready);
+        let states = h.recorder.states.lock().unwrap().clone();
+        assert!(states.contains(&SyncState::Syncing {
+            items_seen: 0,
+            resync: true
+        }));
     }
 }

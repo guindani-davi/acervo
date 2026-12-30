@@ -224,8 +224,15 @@
           <a routerLink="/accounts" class="link">Contas</a> para voltar a sincronizar.
         }
         @case ('baseMissing') {
-          {{ status.email }}: crie uma pasta chamada Acervo na raiz deste OneDrive para a conta
-          entrar no acervo.
+          @if (status.state.kind === 'baseMissing' && status.state.movedTo !== null) {
+            {{ status.email }}: a pasta Acervo deste OneDrive agora está em
+            {{ status.state.movedTo }}. Volte o nome para Acervo, na raiz, para a conta seguir
+            sincronizando. Até lá, os arquivos dela ficam na pasta, mas nada é enviado nem apagado.
+          } @else {
+            {{ status.email }}: crie uma pasta chamada Acervo na raiz deste OneDrive (ou traga de
+            volta a que existia) para a conta entrar no acervo. Enquanto isso, o que já era desta
+            conta fica na pasta, sem nada ser enviado nem apagado.
+          }
         }
         @default {
           {{ status.email }}: a sincronização falhou e será tentada de novo no próximo intervalo.

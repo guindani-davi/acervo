@@ -240,7 +240,7 @@ mod tests {
         let index = Arc::new(Index::open_in_memory().unwrap());
         for (account, base) in [("A", "a0"), ("B", "b0"), ("C", "c0")] {
             index
-                .reset_account(account, base, DeltaScope::Folder)
+                .restart_account(account, base, DeltaScope::Folder)
                 .unwrap();
         }
         index

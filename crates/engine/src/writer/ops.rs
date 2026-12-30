@@ -96,6 +96,14 @@ impl WriteService {
                 }
                 self.solved(&label);
             }
+            Err(Failure::Waiting(reason)) => {
+                // A conta não está pronta: tenta de novo depois, sem virar problema nem contar
+                // como tentativa.
+                tracing::debug!(caminho = %label, motivo = %reason, "operação espera a conta");
+                let _ =
+                    self.index
+                        .postpone_op(op.id, &reason, now_unix() + plan::ACCOUNT_WAIT_SECS);
+            }
             Err(failure) => match plan::op_failure(op.kind, failure.kind(), op.attempts) {
                 OpFailure::Drop => {
                     let _ = self.index.finish_op(op.id);
@@ -160,10 +168,12 @@ impl WriteService {
     pub(super) fn apply_rename(&self, running: &Running, op: &WriteOp) -> Outcome {
         let target = op.target.as_deref().unwrap_or_default();
         // O Windows aprovou, mas o renomear pode ter falhado ou sido desfeito.
+        let items = self.op_items(op);
+        // Com o índice da conta incompleto, o item pode estar em outro lugar na nuvem (A7).
+        self.require_ready(items.iter().map(|(account, _)| account.as_str()))?;
         let local = running.handle.inspect(target)?;
         let source_present =
             key(target) != key(&op.path) && running.handle.inspect(&op.path)?.is_some();
-        let items = self.op_items(op);
         let (new_name, new_dir) = match plan::rename(
             op,
             local.is_some(),
@@ -238,8 +248,10 @@ impl WriteService {
     }
 
     pub(super) fn apply_delete(&self, running: &Running, op: &WriteOp) -> Outcome {
-        let present = running.handle.inspect(&op.path)?.is_some();
         let items = self.op_items(op);
+        // "Item que o índice não conhece não é apagado" só vale com o índice da conta completo.
+        self.require_ready(items.iter().map(|(account, _)| account.as_str()))?;
+        let present = running.handle.inspect(&op.path)?.is_some();
         let mut known = Vec::with_capacity(items.len());
         for (account_id, item_id) in &items {
             known.push(
@@ -333,6 +345,11 @@ impl WriteService {
         let Some((account_id, item_id, _)) = decode_blob_full(&state.blob) else {
             return Ok(false);
         };
+        // Com o índice da conta incompleto, "o índice tem o item em outro caminho" pode ser só
+        // o índice velho: fica para quando a conta estiver pronta (A7).
+        if !self.gate().ready(&account_id) {
+            return Ok(false);
+        }
         let Some(known) = self
             .index
             .item(&account_id, &item_id)

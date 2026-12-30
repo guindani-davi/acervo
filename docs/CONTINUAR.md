@@ -82,19 +82,25 @@ Fases 0 a 5 do plano prontas. Depois delas veio a análise (`docs/ANALISE.md`), 
 | 1. Proteções pontuais (C2, A4, A1, A2, M8) | Feita, testada no Windows | `315043a`, `2729b10` |
 | 2. Registro do estado sincronizado e hash (C1, A3, M7, C3) | Feita, testada no Windows e no OneDrive real | `a4c44ae` |
 | 3. Decisões em `engine::plan` com testes de tabela; `writer.rs` dividido | Feita, testada no Windows | `d1fbcd9` |
-| 4. Estado por conta (A7), identidade de pastas (A6, A5) e uma varredura só | **Próxima** | |
+| 4a. Estado por conta (A7) | Feita no código, **falta testar no Windows** | |
+| 4b. Identidade de pastas (A6, A5) | **Próxima** | |
+| 4c. Uma varredura só (7.3, K3, K6) | Pendente | |
 | 5. Interface: lista "precisa de você", apagados recentemente, conflitos | Pendente | |
 | 6. Cenários de teste no Windows automatizados | Pendente | |
 
-### Etapa 4, a próxima
+### Etapa 4
 
-Ler antes as seções 5 (A5, A6, A7, K3, K6, K7), 7.3 e 7.4 da análise. Em resumo:
+Desenho aprovado em 30/12, em três partes (cada uma com commit e teste no Windows). Decisões do
+usuário: pasta `Acervo` sumida ou renomeada mantém os arquivos e avisa; conta na primeira
+sincronização não esconde as outras do Explorer; arquivo só local numa pasta apagada na nuvem fica
+parado e avisa (não recria a pasta).
 
-- **A7, estado por conta:** cada conta passa a ter um estado (pronta, primeira sincronização,
-  ressincronizando, sem pasta-base). Listagem, passada da nuvem e escrita ignoram contas que não
-  estão prontas, em vez de tratar um índice vazio como "a nuvem apagou tudo". Hoje, se o OneDrive
-  forçar uma ressincronização ou a pasta `Acervo` de uma conta for renomeada, os placeholders dela
-  somem do disco, inclusive os fixados.
+- **4a, feita no código:** fase por conta no índice e geração por listagem (ver seção 7 da
+  análise). Testar no Windows, depois de instalar o app (seção 3): (1) renomear a pasta `Acervo`
+  de uma conta pelo site e conferir que os arquivos dela continuam na pasta, a tela Início mostra
+  o nome novo, e ao voltar o nome tudo segue; (2) com a pasta renomeada, apagar no PC um arquivo
+  dessa conta e conferir que nada sai da nuvem até ela voltar; (3) uma conta nova entrando não
+  some com as outras do Explorer.
 - **A6, identidade de pastas:** a tabela `synced` passa a ter linhas de pasta (`kind`). Mover ou
   renomear uma pasta com o app fechado vira um único mover na nuvem, em vez de mover arquivo por
   arquivo e deixar a pasta antiga vazia na nuvem.

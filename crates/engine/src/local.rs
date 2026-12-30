@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use mount::{BackendError, Entry, LocalItem, MountError, Pin};
 
 use crate::index::key;
-use crate::plan::{self, Reconcile, TreeChild};
+use crate::plan::{self, AccountGate, Reconcile, TreeChild};
 
 /// O disco, visto pelas regras desta parte.
 pub trait LocalFs: Send + Sync {
@@ -89,63 +89,81 @@ pub fn reconcile(
     fs: &dyn LocalFs,
     expected: &Expected<'_>,
 ) -> Result<ReconcileReport, BackendError> {
-    reconcile_keeping(fs, expected, &|_| false)
+    reconcile_keeping(fs, expected, &|_| false, &AccountGate::default())
 }
 
-/// Como [`reconcile`], sem tocar no que `keep` protege: o destino de um renomear feito no
-/// computador que ainda não chegou à nuvem (o índice não o conhece, e ele seria apagado).
+/// Como [`reconcile`], sem tocar no que `keep` protege (o destino de um renomear feito no
+/// computador que ainda não chegou à nuvem: o índice não o conhece, e ele seria apagado) nem no
+/// que é de conta que não está pronta (`gate`, A7: o índice dela pode estar incompleto).
 pub fn reconcile_keeping(
     fs: &dyn LocalFs,
     expected: &Expected<'_>,
     keep: &dyn Fn(&str) -> bool,
+    gate: &AccountGate,
 ) -> Result<ReconcileReport, BackendError> {
     let mut report = ReconcileReport::default();
-    reconcile_dir(fs, expected, keep, "", &mut report)?;
+    let walk = Walk {
+        fs,
+        expected,
+        keep,
+        gate,
+    };
+    walk.dir("", &mut report)?;
     Ok(report)
 }
 
-fn reconcile_dir(
-    fs: &dyn LocalFs,
-    expected: &Expected<'_>,
-    keep: &dyn Fn(&str) -> bool,
-    dir: &str,
-    report: &mut ReconcileReport,
-) -> Result<(), BackendError> {
-    let Ok(local) = fs.scan(dir) else {
-        report.skipped.push(dir.to_owned());
-        return Ok(());
-    };
-    if local.is_empty() {
-        return Ok(());
-    }
-    let wanted: HashMap<String, Entry> = expected(dir)?
-        .into_iter()
-        .map(|entry| (key(&entry.name), entry))
-        .collect();
+/// O que uma passada de [`reconcile_keeping`] consulta.
+struct Walk<'a> {
+    fs: &'a dyn LocalFs,
+    expected: &'a Expected<'a>,
+    keep: &'a dyn Fn(&str) -> bool,
+    gate: &'a AccountGate,
+}
 
-    for item in local {
-        let path = join(dir, &item.name);
-        let target = wanted.get(&key(&item.name));
-        match plan::reconcile_item(&item, target, keep(&path)) {
-            Reconcile::Leave => {}
-            Reconcile::Recurse => reconcile_dir(fs, expected, keep, &path, report)?,
-            Reconcile::RemoveTree => {
-                remove_tree(fs, &path, report);
-            }
-            Reconcile::Replace => {
-                let entry = target.expect("item da nuvem");
-                match fs.replace(&path, entry) {
-                    Ok(()) => report.replaced.push(path),
-                    Err(error) => skip(report, path, error),
-                }
-            }
-            Reconcile::Remove => match fs.remove(&path) {
-                Ok(()) => report.removed.push(path),
-                Err(error) => skip(report, path, error),
-            },
+impl Walk<'_> {
+    fn dir(&self, dir: &str, report: &mut ReconcileReport) -> Result<(), BackendError> {
+        let Self {
+            fs,
+            expected,
+            keep,
+            gate,
+        } = *self;
+        let Ok(local) = fs.scan(dir) else {
+            report.skipped.push(dir.to_owned());
+            return Ok(());
+        };
+        if local.is_empty() {
+            return Ok(());
         }
+        let wanted: HashMap<String, Entry> = expected(dir)?
+            .into_iter()
+            .map(|entry| (key(&entry.name), entry))
+            .collect();
+
+        for item in local {
+            let path = join(dir, &item.name);
+            let target = wanted.get(&key(&item.name));
+            match plan::reconcile_item(&item, target, keep(&path), gate.settled(&item)) {
+                Reconcile::Leave => {}
+                Reconcile::Recurse => self.dir(&path, report)?,
+                Reconcile::RemoveTree => {
+                    remove_tree(fs, gate, &path, report);
+                }
+                Reconcile::Replace => {
+                    let entry = target.expect("item da nuvem");
+                    match fs.replace(&path, entry) {
+                        Ok(()) => report.replaced.push(path),
+                        Err(error) => skip(report, path, error),
+                    }
+                }
+                Reconcile::Remove => match fs.remove(&path) {
+                    Ok(()) => report.removed.push(path),
+                    Err(error) => skip(report, path, error),
+                },
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn skip(report: &mut ReconcileReport, path: String, error: MountError) {
@@ -154,7 +172,12 @@ fn skip(report: &mut ReconcileReport, path: String, error: MountError) {
 }
 
 /// Apaga uma pasta que sumiu da nuvem, mas só o que é placeholder. Devolve se a pasta saiu.
-fn remove_tree(fs: &dyn LocalFs, dir: &str, report: &mut ReconcileReport) -> bool {
+fn remove_tree(
+    fs: &dyn LocalFs,
+    gate: &AccountGate,
+    dir: &str,
+    report: &mut ReconcileReport,
+) -> bool {
     let Ok(items) = fs.scan(dir) else {
         report.skipped.push(dir.to_owned());
         return false;
@@ -162,13 +185,13 @@ fn remove_tree(fs: &dyn LocalFs, dir: &str, report: &mut ReconcileReport) -> boo
     let mut empty = true;
     for item in items {
         let path = join(dir, &item.name);
-        match plan::tree_child(&item) {
+        match plan::tree_child(&item, gate.settled(&item)) {
             TreeChild::Keep => {
                 report.kept.push(path);
                 empty = false;
             }
             TreeChild::Recurse => {
-                if !remove_tree(fs, &path, report) {
+                if !remove_tree(fs, gate, &path, report) {
                     empty = false;
                 }
             }
@@ -455,7 +478,13 @@ mod tests {
         fs.add("velho.zip", ph("velho.zip", 10, "x", 10));
         let expected = cloud(&[("", vec![dir("sub"), file("novo.zip", 10, "x")])]);
 
-        let report = reconcile_keeping(&fs, &expected, &|path| path == "sub2").unwrap();
+        let report = reconcile_keeping(
+            &fs,
+            &expected,
+            &|path| path == "sub2",
+            &AccountGate::default(),
+        )
+        .unwrap();
 
         assert_eq!(report.removed, ["velho.zip"]);
         assert_eq!(fs.paths(), ["sub2", "sub2/a.bin"]);
@@ -518,6 +547,49 @@ mod tests {
         assert_eq!(fs.paths(), ["gba", "gba/c.srm"]);
         assert_eq!(report.kept, ["gba/c.srm"]);
         assert!(report.removed.contains(&"snes".to_owned()));
+    }
+
+    /// A7: a conta B está ressincronizando (ou sem pasta-base) e o índice ainda não tem os
+    /// itens dela. Nada dela sai do disco, inclusive a pasta que só ela tem; o que é da conta A,
+    /// pronta, segue a nuvem.
+    #[test]
+    fn account_not_ready_keeps_its_placeholders() {
+        use crate::index::AccountPhase;
+        use crate::mount_backend::encode_blob;
+        let blob = |account: &str, item: &str| {
+            String::from_utf8(encode_blob(account, item, Some(100))).unwrap()
+        };
+        let fs = FakeFs::default();
+        fs.add("jogos", folder("jogos"));
+        fs.add("jogos/a.7z", ph("a.7z", 10, &blob("A", "a"), 10));
+        fs.add("jogos/b.7z", ph("b.7z", 10, &blob("B", "b"), 10));
+        fs.add("filmes", folder("filmes"));
+        fs.add("filmes/c.mkv", ph("c.mkv", 10, &blob("B", "c"), 0));
+        fs.add("filmes/d.mkv", ph("d.mkv", 10, &blob("A", "d"), 0));
+        // O índice só tem a pasta jogos, vazia.
+        let expected = cloud(&[("", vec![dir("jogos")])]);
+        let phases = HashMap::from([
+            ("A".to_owned(), AccountPhase::Ready),
+            ("B".to_owned(), AccountPhase::Resync),
+        ]);
+        let gate = AccountGate::new(["A", "B"], &phases);
+
+        let report = reconcile_keeping(&fs, &expected, &|_| false, &gate).unwrap();
+
+        assert_eq!(
+            fs.paths(),
+            ["filmes", "filmes/c.mkv", "jogos", "jogos/b.7z"]
+        );
+        assert_eq!(report.removed, ["jogos/a.7z", "filmes/d.mkv"]);
+
+        // Pronta de novo: o que a listagem completa não trouxe sai.
+        let phases = HashMap::from([
+            ("A".to_owned(), AccountPhase::Ready),
+            ("B".to_owned(), AccountPhase::Ready),
+        ]);
+        let gate = AccountGate::new(["A", "B"], &phases);
+        reconcile_keeping(&fs, &expected, &|_| false, &gate).unwrap();
+        assert_eq!(fs.paths(), ["jogos"]);
     }
 
     #[test]

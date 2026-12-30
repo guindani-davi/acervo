@@ -335,6 +335,7 @@ nesse intervalo, por exemplo disparada pelo delta de outra conta, apaga do disco
 placeholders sincronizados dela, inclusive os fixados (que serão baixados de novo). Enquanto o
 índice se refaz, a listagem devolve pastas incompletas que o Windows guarda, e exclusões feitas
 nesse meio tempo terminam como "nada a apagar", de modo que o arquivo volta depois.
+_(Corrigido na etapa 4a, seção 7.)_
 
 ### Médios
 
@@ -526,7 +527,18 @@ você" na interface, com as opções (renomear, manter os dois, desfazer). Isso 
    renomear sem reenviar, apagar, mover com o app fechado e religar depois de o app parar, e o
    `acervo-cli teste-escrita` no OneDrive real. Uma passada só para tudo (seção 7.3) fica para a
    etapa 4.
-4. **Estado por conta** (A7) e **identidade de pastas** (A6).
+4. **Estado por conta** (A7) e **identidade de pastas** (A6), em três partes:
+   - **4a, estado por conta** _(feita no código em 30/12, falta testar no Windows)_: cada conta
+     tem uma fase no índice (`sync_state.phase`: primeira listagem, pronta, ressincronizando, sem
+     pasta-base). Ressincronizar não esvazia mais o índice: cada item visto leva a geração da
+     listagem (`items.seen`) e o que não foi visto só sai quando a listagem termina. Pasta-base
+     sumida ou renomeada deixa os itens como estão e diz para onde a pasta foi. A listagem deixa de
+     fora só a conta na primeira listagem (as outras aparecem); a passada da nuvem não apaga nem
+     troca nada de conta que não está pronta (`plan::AccountGate`); renomear, apagar e alterar
+     esperam a conta (`Failure::Waiting`, sem virar problema), e arquivo novo espera quando a
+     pasta dele está mais completa numa conta parada (`plan::new_file_gate`).
+   - **4b, identidade de pastas** (A6, A5): pendente.
+   - **4c, uma varredura só** (7.3, K3, K6): pendente.
 5. **Interface:** lista "precisa de você", apagados recentemente, conflitos.
 6. **Testes no Windows:** um conjunto de cenários reais (mover com o app fechado, desinstalar e
    reinstalar, conflitos) que rode numa pasta de teste e numa conta de teste, para não depender de

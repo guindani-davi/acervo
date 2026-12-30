@@ -135,14 +135,23 @@ pub struct SyncStatus {
 pub enum SyncState {
     Idle,
     /// Lendo as mudanças do OneDrive; `items_seen` conta os itens recebidos até agora.
+    /// `resync`: a listagem completa recomeçou (o OneDrive pediu, ou a pasta-base foi recriada);
+    /// até o fim, os arquivos desta conta ficam como estavam.
     Syncing {
         #[serde(rename = "itemsSeen")]
         #[ts(type = "number", rename = "itemsSeen")]
         items_seen: u64,
+        resync: bool,
     },
     NeedsLogin,
-    /// A pasta-base não existe na conta.
-    BaseMissing,
+    /// A pasta-base não existe na conta. Os arquivos da conta ficam na pasta, mas nada é
+    /// enviado nem apagado nela. `moved_to`: o caminho novo, quando a pasta só mudou de nome ou
+    /// de lugar no OneDrive.
+    BaseMissing {
+        #[serde(rename = "movedTo")]
+        #[ts(rename = "movedTo")]
+        moved_to: Option<String>,
+    },
     Error {
         message: String,
     },

@@ -80,7 +80,7 @@ export function sampleStatuses(now = Date.now()): SyncStatus[] {
     {
       accountId: 'a2',
       email: 'acervo.dois@outlook.com',
-      state: { kind: 'syncing', itemsSeen: 12_000 },
+      state: { kind: 'syncing', itemsSeen: 12_000, resync: false },
       lastSyncAt: now - 7 * MINUTE,
     },
     {

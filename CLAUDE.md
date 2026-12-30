@@ -42,8 +42,9 @@ montar o ambiente do zero). O `README.md` diz como rodar, a linha de comando e o
 - Análise da aplicação em `docs/ANALISE.md` (achados e ordem das etapas). Etapas 1 (proteções
   pontuais), 2 (registro do estado sincronizado, tabela `synced`, e hash `quickXorHash`) e 3
   (decisões em `engine::plan` e `writer.rs` dividido em `writer/`) feitas e testadas no Windows.
-  A próxima é a 4 (`docs/CONTINUAR.md`). O comportamento de cada operação está em
-  `docs/OPERACOES.md`.
+  A etapa 4 foi dividida em 4a, 4b e 4c. A 4a (fase por conta, A7) está feita no código e falta
+  testar no Windows; a próxima é a 4b (`docs/CONTINUAR.md`). O comportamento de cada operação
+  está em `docs/OPERACOES.md`.
 
 ## Estrutura
 
@@ -171,6 +172,13 @@ montar o ambiente do zero). O `README.md` diz como rodar, a linha de comando e o
   (`plan::same_as_synced`). Ler um placeholder para o hash usa `MountHandle::open_local_only`, que
   faz o pedido de dados do próprio app falhar em vez de baixar (o Windows às vezes diz que o arquivo
   está inteiro quando não está).
+- O índice de uma conta nunca é esvaziado para sincronizar de novo (`Index::restart_account` só
+  sobe a geração; o que a listagem não viu sai em `save_completed`). Índice incompleto parece "a
+  nuvem apagou tudo": só conta com fase `ready` (`plan::AccountGate`) tem placeholder apagado ou
+  trocado, renomear/apagar/envio na nuvem. `remove_account` é só para desconectar a conta.
+- Com `core.autocrlf=true` (padrão do Git para Windows), `cargo test` deixa os arquivos de
+  `ui/src/app/core/ipc/bindings/` como modificados só pelo fim de linha: conferir com
+  `git diff --ignore-cr-at-eol` e desfazer os que não mudaram de verdade.
 - No OneDrive pessoal: gravar `fileSystemInfo.lastModifiedDateTime` muda o `lastModifiedDateTime` do
   item (a data que vai para o placeholder); a `cTag` só muda com o conteúdo (não ao renomear, mover
   ou gravar a data), mas renomear muda a data. Conflito usa a `cTag` do registro.

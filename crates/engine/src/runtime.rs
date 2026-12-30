@@ -108,7 +108,9 @@ fn apply_cloud_changes(handle: &mount::MountHandle, backend: &LibraryBackend) {
     use mount::Backend;
     let expected = |dir: &str| backend.list(dir);
     let keep = |path: &str| backend.protects(path);
-    match local::reconcile_keeping(handle, &expected, &keep) {
+    // Conta sem o índice completo (ressincronizando, sem pasta-base) não perde nada do disco.
+    let gate = backend.account_gate();
+    match local::reconcile_keeping(handle, &expected, &keep, &gate) {
         Ok(report) => {
             if !report.removed.is_empty() || !report.replaced.is_empty() {
                 tracing::info!(
