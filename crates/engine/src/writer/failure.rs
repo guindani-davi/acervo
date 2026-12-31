@@ -72,6 +72,13 @@ impl From<EngineError> for Failure {
         match error {
             EngineError::Graph(error) => error.into(),
             EngineError::NeedsLogin => Self::Retry("a conta precisa entrar de novo".into()),
+            // Erro do índice não passa repetindo (30/12: um renomear tentou por horas): só o
+            // banco ocupado por outro processo (a linha de comando) é passageiro.
+            EngineError::Index(message)
+                if !message.contains("locked") && !message.contains("busy") =>
+            {
+                Self::Permanent(EngineError::Index(message).to_string())
+            }
             other => Self::Retry(other.to_string()),
         }
     }
@@ -125,5 +132,13 @@ mod tests {
             }),
             Failure::Retry(_)
         ));
+    }
+
+    #[test]
+    fn index_errors_are_not_retried_forever() {
+        let unique = EngineError::Index("UNIQUE constraint failed: synced.path_key".into());
+        assert!(matches!(Failure::from(unique), Failure::Permanent(_)));
+        let busy = EngineError::Index("database is locked".into());
+        assert!(matches!(Failure::from(busy), Failure::Retry(_)));
     }
 }

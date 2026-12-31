@@ -1048,7 +1048,10 @@ impl Index {
     }
 
     /// Um renomear ou mover chegou à nuvem: as linhas de `from` (e de dentro dela, se for pasta)
-    /// passam para `to`.
+    /// passam para `to`. Se o destino já tem a linha do mesmo item, ela fica e a do caminho antigo
+    /// sai: um placeholder lido no caminho novo antes de o renomear chegar à nuvem já gravou a
+    /// linha dele lá (bug de 30/12: o renomear batia na chave e repetia para sempre). Linha de
+    /// outro item no destino sobrou de um arquivo que não está mais ali e é trocada.
     pub fn move_synced(&self, from: &str, to: &str) -> Result<()> {
         let depth = from.split('/').count();
         self.with(|conn| {
@@ -1061,6 +1064,28 @@ impl Index {
                 } else {
                     format!("{to}/{}", rest.join("/"))
                 };
+                if key(&path) != key(&row.path) {
+                    let there: Option<(String, String)> = tx
+                        .query_row(
+                            "SELECT account_id, item_id FROM synced WHERE path_key = ?1",
+                            [key(&path)],
+                            |found| Ok((found.get(0)?, found.get(1)?)),
+                        )
+                        .optional()?;
+                    match there {
+                        Some((account, item))
+                            if account == row.account_id && item == row.item_id =>
+                        {
+                            tx.execute("DELETE FROM synced WHERE path_key = ?1", [key(&row.path)])?;
+                            continue;
+                        }
+                        // De outro item: sobrou de um arquivo que não está mais ali.
+                        Some(_) => {
+                            tx.execute("DELETE FROM synced WHERE path_key = ?1", [key(&path)])?;
+                        }
+                        None => {}
+                    }
+                }
                 tx.execute(
                     "UPDATE synced SET path_key = ?1, path = ?2 WHERE path_key = ?3",
                     params![key(&path), path, key(&row.path)],
@@ -1747,6 +1772,43 @@ mod tests {
                 .is_none()
         );
         assert!(index.synced("Jogos/snes2/d.srm").unwrap().is_some());
+    }
+
+    #[test]
+    fn move_onto_an_existing_row_finishes() {
+        let index = Index::open_in_memory().unwrap();
+        // Lido no caminho novo antes de o renomear chegar à nuvem: o download gravou a linha.
+        index
+            .record_synced(&synced_file("S/a.mkv", "1"), 0)
+            .unwrap();
+        let downloaded = SyncedFile {
+            ctag: None,
+            ..synced_file("S/Season 01/a.mkv", "1")
+        };
+        index.note_downloaded(&downloaded, 1).unwrap();
+        index.move_synced("S/a.mkv", "S/Season 01/a.mkv").unwrap();
+        assert!(index.synced("S/a.mkv").unwrap().is_none());
+        assert_eq!(
+            index.synced("S/Season 01/a.mkv").unwrap().unwrap(),
+            downloaded
+        );
+        // Repetir (a operação tentada de novo) não falha.
+        index.move_synced("S/a.mkv", "S/Season 01/a.mkv").unwrap();
+
+        // Linha de outro item no destino: sobrou, e a do item movido fica no lugar.
+        index
+            .record_synced(&synced_file("S/b.mkv", "2"), 0)
+            .unwrap();
+        index
+            .record_synced(&synced_file("S/c.mkv", "3"), 0)
+            .unwrap();
+        index.move_synced("S/b.mkv", "S/c.mkv").unwrap();
+        assert_eq!(index.synced("S/c.mkv").unwrap().unwrap().item_id, "2");
+        assert!(index.synced("S/b.mkv").unwrap().is_none());
+
+        // Só maiúsculas: a linha continua.
+        index.move_synced("S/c.mkv", "S/C.mkv").unwrap();
+        assert_eq!(index.synced("S/C.mkv").unwrap().unwrap().path, "S/C.mkv");
     }
 
     #[test]
