@@ -16,19 +16,29 @@ use tauri::{Manager, RunEvent};
 
 /// Log no terminal e em `%LOCALAPPDATA%\Acervo\data\acervo.log` (o app não tem console em
 /// release). O arquivo recomeça a cada abertura, para não crescer sem limite; o anterior fica em
-/// `acervo.log.1`.
-fn init_logging(paths: &AppPaths) {
+/// `acervo.log.1`. Devolve a trava da instância, que vale enquanto o processo roda.
+fn init_logging(paths: &AppPaths) -> Option<std::fs::File> {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "info,acervo=debug,engine=debug,graph=debug,mount=debug".into());
-    // O log da sessão anterior fica em `acervo.log.1`, para o que aconteceu antes de reabrir
-    // (uma atualização, o Windows reiniciando) não se perder.
-    let _ = std::fs::rename(paths.log_file(), paths.log_file().with_extension("log.1"));
-    let file = std::fs::create_dir_all(&paths.data_dir)
-        .and_then(|()| std::fs::File::create(paths.log_file()))
-        .ok();
+    let _ = std::fs::create_dir_all(&paths.data_dir);
+    // Abrir o Acervo com ele já aberto não pode mexer nos logs: a segunda instância só avisa a
+    // primeira e fecha, e trocar o arquivo levava junto o log da que estava rodando (30/12).
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(paths.data_dir.join("acervo.lock"))
+        .ok()
+        .filter(|lock| lock.try_lock().is_ok());
+    let file = lock.as_ref().and_then(|_| {
+        // O log da sessão anterior fica em `acervo.log.1`, para o que aconteceu antes de reabrir
+        // (uma atualização, o Windows reiniciando) não se perder.
+        let _ = std::fs::rename(paths.log_file(), paths.log_file().with_extension("log.1"));
+        std::fs::File::create(paths.log_file()).ok()
+    });
     tracing_subscriber::registry()
         .with(filter)
         .with(tracing_subscriber::fmt::layer())
@@ -38,11 +48,12 @@ fn init_logging(paths: &AppPaths) {
                 .with_writer(std::sync::Mutex::new(file))
         }))
         .init();
+    lock
 }
 
 fn main() {
     let paths = AppPaths::system().expect("pasta de configuração do usuário");
-    init_logging(&paths);
+    let _instance = init_logging(&paths);
 
     // Chamado pelo desinstalador: desfaz a pasta e sai, sem abrir nada.
     if std::env::args().any(|arg| arg == "--uninstall") {

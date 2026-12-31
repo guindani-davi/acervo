@@ -578,9 +578,12 @@ impl WriteService {
         };
         let found = local_changes(running.handle.as_ref(), &self.ignore_list());
         if !found.is_empty() {
+            // Nem todos sobem: placeholder fora de sincronia com o conteúdo igual só é religado.
+            let first: Vec<&str> = found.iter().take(10).map(String::as_str).collect();
             tracing::info!(
                 arquivos = found.len(),
-                "arquivos para enviar encontrados ao abrir"
+                primeiros = %first.join(" | "),
+                "arquivos para conferir encontrados ao abrir"
             );
         }
         {
