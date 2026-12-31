@@ -82,11 +82,41 @@ Fases 0 a 5 do plano prontas. Depois delas veio a análise (`docs/ANALISE.md`), 
 | 1. Proteções pontuais (C2, A4, A1, A2, M8) | Feita, testada no Windows | `315043a`, `2729b10` |
 | 2. Registro do estado sincronizado e hash (C1, A3, M7, C3) | Feita, testada no Windows e no OneDrive real | `a4c44ae` |
 | 3. Decisões em `engine::plan` com testes de tabela; `writer.rs` dividido | Feita, testada no Windows | `d1fbcd9` |
-| 4a. Estado por conta (A7) | Feita no código, **falta testar no Windows** | |
+| 4a. Estado por conta (A7) | Feita no código, **falta testar no Windows** | `8f41ed9` |
+| Correções de 30–31/12 (renomear preso, conflito falso, log perdido) | Feitas no código, **falta testar no Windows** | |
 | 4b. Identidade de pastas (A6, A5) | **Próxima** | |
 | 4c. Uma varredura só (7.3, K3, K6) | Pendente | |
 | 5. Interface: lista "precisa de você", apagados recentemente, conflitos | Pendente | |
 | 6. Cenários de teste no Windows automatizados | Pendente | |
+
+### Correções de 30–31/12
+
+Vieram de dois relatórios de uso da skill `organizar-obra` dentro do Acervo (mover cada episódio
+para `Season XX` e logo depois ler ou alterar o arquivo):
+
+- **Renomear preso com `UNIQUE constraint failed: synced.path_key`:** um placeholder só na nuvem,
+  lido no caminho novo antes de o renomear chegar à nuvem, grava a linha do download lá; o
+  `move_synced` batia nela e a operação repetia para sempre. Agora a linha do destino fica e a do
+  caminho antigo sai, e erro do índice numa operação vira problema na tela em vez de repetir.
+- **"(conflito PC)" falso ao renomear e logo alterar:** renomear muda a data do item no OneDrive;
+  com a linha sem `cTag` (as de download não têm), a data diferente parecia alteração na nuvem.
+  `plan::cloud_changed` compara o hash antes da data.
+- **Log perdido:** abrir o Acervo com ele já aberto trocava o `acervo.log` da instância que estava
+  rodando. Agora só a primeira instância (trava em `acervo.lock`) mexe nos logs.
+- **`acervo-cli verificar`:** operações com erro, item em mais de um caminho, registro com caminho
+  diferente do índice e cópias "(conflito PC)". "Tudo em ordem." quando não há nada.
+
+Testar no Windows, junto com a 4a, rodando `acervo-cli verificar` depois de cada um:
+
+1. Mover uns 20 arquivos só na nuvem para uma pasta `Season 01` nova e ler o começo de cada um
+   logo depois (`mkvmerge -J`): a fila termina sem erro.
+2. Renomear e, 2 segundos depois, alterar com `mkvpropedit`, num arquivo fixado e num só na nuvem:
+   um arquivo só, no nome novo e com o conteúdo novo, sem "(conflito PC)".
+3. Conflito de verdade (alterar pelo site e no PC): continua gerando a cópia.
+4. Abrir o Acervo de novo com ele aberto: o `acervo.log` continua crescendo.
+5. Mover um arquivo só na nuvem e lê-lo inteiro logo depois. No relatório de 30/12 isso deu
+   `Errno 22` no Python (que mostra assim os erros de arquivo de nuvem que não conhece) e o log
+   se perdeu; se repetir, o log agora mostra o erro do Windows.
 
 ### Etapa 4
 
@@ -123,6 +153,10 @@ caso novo começa como um caso na tabela de `engine::plan`; testar no Windows nu
 - **Código:** K4 (sem teste automático do código do Windows), K5 (erros classificados por texto),
   K7 (concorrência sem dono claro), K8 (tempos fixos espalhados).
 - **Casos de uso não cobertos:** seção 6 da análise.
+- **Testes de aceitação da skill `organizar-obra`** (para a etapa 6), além dos da seção acima:
+  trocar dois nomes passando por um temporário (`A→tmp`, `B→A`, `tmp→B`), mover uma pasta
+  `.trickplay` com arquivos, remux (`mkvmerge` cria o novo e apaga o antigo), gravar poucos bytes
+  no meio de um MKV de 500 MB só na nuvem, e fechar o app no meio de uma fila de renomear.
 - **Log repetido:** "pasta criada na nuvem" aparece uma vez por thread de envio quando várias
   garantem a mesma pasta nova ao mesmo tempo (`create_folder` devolve a pasta existente; só o log
   repete).

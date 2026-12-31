@@ -42,8 +42,9 @@ montar o ambiente do zero). O `README.md` diz como rodar, a linha de comando e o
 - Análise da aplicação em `docs/ANALISE.md` (achados e ordem das etapas). Etapas 1 (proteções
   pontuais), 2 (registro do estado sincronizado, tabela `synced`, e hash `quickXorHash`) e 3
   (decisões em `engine::plan` e `writer.rs` dividido em `writer/`) feitas e testadas no Windows.
-  A etapa 4 foi dividida em 4a, 4b e 4c. A 4a (fase por conta, A7) está feita no código e falta
-  testar no Windows; a próxima é a 4b (`docs/CONTINUAR.md`). O comportamento de cada operação
+  A etapa 4 foi dividida em 4a, 4b e 4c. A 4a (fase por conta, A7) e as correções de 30–31/12
+  (renomear preso, conflito falso, log perdido, `acervo-cli verificar`) estão feitas no código e
+  falta testar no Windows; a próxima é a 4b (`docs/CONTINUAR.md`). O comportamento de cada operação
   está em `docs/OPERACOES.md`.
 
 ## Estrutura
@@ -55,7 +56,7 @@ montar o ambiente do zero). O `README.md` diz como rodar, a linha de comando e o
   executam. Caso novo de sincronização: primeiro um caso na tabela, depois o código.
 - `crates/mount`: a pasta no Explorer (crate `cloud-filter`). Código real só em `#[cfg(windows)]`.
 - `crates/cli`: `acervo-cli` (`sync`, `tree`, `find`, `collisions`, `stats`, `mount`, `unmount`,
-  `cache`, `fixar`, `liberar`, `fila [confirmar|restaurar]`, `teste-escrita`).
+  `cache`, `fixar`, `liberar`, `fila [confirmar|restaurar]`, `verificar`, `teste-escrita`).
 - `app`: Tauri 2 (comandos, bandeja, eventos). `ui`: Angular 22 zoneless + DaisyUI 5, com APIs
   falsas que deixam a interface abrir no navegador (`npm run dev:ui`).
 - Tipos Rust → TypeScript gerados por `ts-rs` ao rodar `cargo test` (em
@@ -182,3 +183,13 @@ montar o ambiente do zero). O `README.md` diz como rodar, a linha de comando e o
 - No OneDrive pessoal: gravar `fileSystemInfo.lastModifiedDateTime` muda o `lastModifiedDateTime` do
   item (a data que vai para o placeholder); a `cTag` só muda com o conteúdo (não ao renomear, mover
   ou gravar a data), mas renomear muda a data. Conflito usa a `cTag` do registro.
+- Um placeholder lido no caminho novo antes de o renomear chegar à nuvem grava a linha do download
+  (`note_downloaded`) no destino. `Index::move_synced` mantém a linha do destino quando é do mesmo
+  item; antes, o renomear batia na chave `path_key` e repetia para sempre (30/12, 52 MKVs).
+- Renomear no OneDrive muda a data do item, e as linhas de download não têm `cTag`: comparar só a
+  data fazia "renomear e logo alterar" virar "(conflito PC)" (31/12, 38 arquivos e 17 GB enviados
+  à toa). `plan::cloud_changed` usa `cTag`, depois o hash, e só no fim a data.
+- Abrir o Acervo com ele aberto roda `init_logging` antes de a instância única fechar o processo
+  novo: só quem segura a trava `acervo.lock` troca os logs.
+- O Python mostra `Errno 22` para os erros de arquivo de nuvem que não conhece: é um pedido de
+  dados que falhou, não um caminho inválido. O motivo fica no log do app.

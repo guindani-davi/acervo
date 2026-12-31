@@ -59,6 +59,9 @@ enum Command {
     /// O que falta ir para a nuvem: arquivos novos ou alterados, renomear e apagar. Com
     /// `confirmar` ou `restaurar`, responde às exclusões em massa (como os botões do Início)
     Fila { acao: Option<String> },
+    /// Confere o registro do que está sincronizado: operações com erro, item em mais de um
+    /// caminho, caminho diferente do índice e cópias "(conflito PC)". Só lê
+    Verificar,
     /// Testa a escrita no OneDrive numa pasta descartável (`_teste-acervo`, que vai para a lixeira)
     TesteEscrita,
 }
@@ -322,6 +325,43 @@ async fn run(cli: Cli) -> Result<(), EngineError> {
                         .unwrap_or_default()
                 };
                 println!("{action}{state}");
+            }
+        }
+        Command::Verificar => {
+            let failing: Vec<_> = engine
+                .index
+                .ops()?
+                .into_iter()
+                .filter(|op| op.last_error.is_some())
+                .collect();
+            let check = engine.index.check_synced()?;
+            for op in &failing {
+                let target = op
+                    .target
+                    .as_deref()
+                    .map(|target| format!(" → {target}"))
+                    .unwrap_or_default();
+                println!(
+                    "Operação com erro: {}{target} (falhou {}×: {})",
+                    op.path,
+                    op.attempts,
+                    op.last_error.as_deref().unwrap_or_default()
+                );
+            }
+            for paths in &check.duplicated {
+                println!(
+                    "Item registrado em mais de um caminho: {}",
+                    paths.join(" | ")
+                );
+            }
+            for (synced, indexed) in &check.misplaced {
+                println!("Registro em {synced}, mas o item está em {indexed}");
+            }
+            for path in &check.conflicts {
+                println!("Cópia de conflito na nuvem: {path}");
+            }
+            if failing.is_empty() && check == engine::index::SyncedCheck::default() {
+                println!("Tudo em ordem.");
             }
         }
         Command::TesteEscrita => write_test::run(service).await?,

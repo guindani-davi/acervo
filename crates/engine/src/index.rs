@@ -281,6 +281,17 @@ pub struct SavedUpload {
     pub name: Option<String>,
 }
 
+/// O que [`Index::check_synced`] encontrou de errado. Tudo vazio: o registro está em ordem.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SyncedCheck {
+    /// Os caminhos de cada item registrado em mais de um lugar.
+    pub duplicated: Vec<Vec<String>>,
+    /// (caminho no registro, caminho do item no índice).
+    pub misplaced: Vec<(String, String)>,
+    /// Cópias "(conflito PC)" na nuvem.
+    pub conflicts: Vec<String>,
+}
+
 /// Um arquivo igual nos dois lados, como estava na última confirmação.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncedFile {
@@ -1120,6 +1131,43 @@ impl Index {
         })
     }
 
+    /// Diagnóstico do registro (`acervo-cli verificar`): itens registrados em mais de um caminho,
+    /// linhas cujo caminho não é o do item no índice e cópias de conflito na nuvem.
+    pub fn check_synced(&self) -> Result<SyncedCheck> {
+        self.with(|conn| {
+            let mut duplicated = Vec::new();
+            let mut statement = conn.prepare(
+                "SELECT group_concat(path, char(10)) FROM synced
+                 GROUP BY account_id, item_id HAVING count(*) > 1",
+            )?;
+            for paths in statement.query_map([], |row| row.get::<_, String>(0))? {
+                duplicated.push(paths?.lines().map(str::to_owned).collect());
+            }
+            let mut misplaced = Vec::new();
+            let mut statement = conn.prepare(
+                "SELECT synced.path, items.path FROM synced
+                 JOIN items ON items.account_id = synced.account_id AND items.id = synced.item_id
+                 WHERE items.path IS NOT NULL AND items.path_key <> synced.path_key",
+            )?;
+            for pair in statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))? {
+                misplaced.push(pair?);
+            }
+            let mut conflicts = Vec::new();
+            let mut statement = conn.prepare(
+                "SELECT path FROM items WHERE path IS NOT NULL AND name LIKE '%(conflito PC)%'
+                 ORDER BY path_key",
+            )?;
+            for path in statement.query_map([], |row| row.get(0))? {
+                conflicts.push(path?);
+            }
+            Ok(SyncedCheck {
+                duplicated,
+                misplaced,
+                conflicts,
+            })
+        })
+    }
+
     // ---- Uso dos arquivos no computador (limite do cache) ----
 
     /// O app baixou algo de `path` em `at` (segundos desde 1970).
@@ -1858,5 +1906,41 @@ mod tests {
         assert_eq!(index.prune_synced().unwrap(), 1);
         assert!(index.synced("a.zip").unwrap().is_some());
         assert!(index.synced("b.zip").unwrap().is_none());
+    }
+
+    #[test]
+    fn check_finds_duplicates_and_stale_paths() {
+        let index = Index::open_in_memory().unwrap();
+        index
+            .restart_account("A", "base", DeltaScope::Folder)
+            .unwrap();
+        index
+            .apply(
+                "A",
+                &[
+                    base("base"),
+                    item("f1", "base", "a.mkv", false),
+                    item("f2", "base", "b (conflito PC).mkv", false),
+                ],
+            )
+            .unwrap();
+        index.rebuild_paths("A", "base").unwrap();
+        assert_eq!(
+            index.check_synced().unwrap().conflicts,
+            ["b (conflito PC).mkv"]
+        );
+
+        index.record_synced(&synced_file("a.mkv", "f1"), 0).unwrap();
+        assert!(index.check_synced().unwrap().duplicated.is_empty());
+        index
+            .record_synced(&synced_file("velho/a.mkv", "f1"), 0)
+            .unwrap();
+        let check = index.check_synced().unwrap();
+        assert_eq!(check.duplicated.len(), 1);
+        assert_eq!(check.duplicated[0].len(), 2);
+        assert_eq!(
+            check.misplaced,
+            [("velho/a.mkv".to_owned(), "a.mkv".to_owned())]
+        );
     }
 }

@@ -97,6 +97,7 @@ Comandos:
 | `fixar <caminho>` | "Sempre manter neste dispositivo" (o app baixa, se estiver aberto) |
 | `liberar <caminho>` | "Liberar espaço" (o app libera, se estiver aberto) |
 | `fila [confirmar\|restaurar]` | o que falta ir para a nuvem; com `confirmar`/`restaurar`, responde às exclusões em massa |
+| `verificar` | confere o registro do que está sincronizado: operações com erro, item em mais de um caminho, caminho diferente do índice e cópias "(conflito PC)" |
 | `teste-escrita` | testa a escrita no OneDrive numa pasta descartável (`Acervo/_teste-acervo`, que termina na lixeira) |
 
 Usa a mesma configuração, o mesmo índice e o mesmo cofre de credenciais do app. Com o app aberto,
