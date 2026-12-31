@@ -158,7 +158,9 @@ pub fn same_metadata(local: &LocalItem, row: Option<&SyncedFile>) -> bool {
 }
 
 /// A nuvem mudou o conteúdo desde a última sincronização? Com a linha do registro, pela versão do
-/// conteúdo (`cTag`, que não muda ao renomear); sem ela, pela data guardada no placeholder.
+/// conteúdo (`cTag`, que não muda ao renomear); a linha de um download não tem `cTag`, e aí vale o
+/// hash. A data é o último recurso: renomear na nuvem muda a data sem mudar o conteúdo (31/12:
+/// renomear e logo alterar gerava "(conflito PC)" falso). Sem a linha, pela data do placeholder.
 pub fn cloud_changed(row: Option<&SyncedFile>, cloud: &DriveItem, base: Option<i64>) -> bool {
     let cloud_modified = cloud
         .last_modified_date_time
@@ -167,7 +169,10 @@ pub fn cloud_changed(row: Option<&SyncedFile>, cloud: &DriveItem, base: Option<i
     match row {
         Some(row) => match (&row.ctag, &cloud.c_tag) {
             (Some(before), Some(now)) => before != now,
-            _ => cloud_modified != row.cloud_mtime,
+            _ => match (row.quick_xor.as_deref(), cloud_hash(cloud)) {
+                (Some(before), Some(now)) => before != now,
+                _ => cloud_modified != row.cloud_mtime,
+            },
         },
         None => base.is_some() && cloud_modified != base,
     }
@@ -1149,6 +1154,28 @@ mod tests {
                 Changed::Conflict,
             ),
             (
+                "Renomeado e alterado antes de o renomear chegar à nuvem (linha do download)",
+                ph("a.srm", false, T0, T1, 9, 9),
+                Some(SyncedFile {
+                    ctag: None,
+                    ..sync.clone()
+                }),
+                Some(cloud(8, T1, "c1", Some(H_A))),
+                None,
+                Changed::Replace,
+            ),
+            (
+                "Alterado nos dois lados, linha do download (hash da nuvem diferente)",
+                ph("a.srm", false, T0, T1, 9, 9),
+                Some(SyncedFile {
+                    ctag: None,
+                    ..sync.clone()
+                }),
+                Some(cloud(8, T1, "c2", Some(H_B))),
+                None,
+                Changed::Conflict,
+            ),
+            (
                 "Apagado na nuvem enquanto era alterado",
                 ph("a.srm", false, T0, T1, 9, 9),
                 Some(sync.clone()),
@@ -1876,7 +1903,24 @@ mod tests {
             &cloud(8, T0, "c2", None),
             Some(t(T0))
         ));
-        // Registro sem cTag: pela data da linha.
+        // Registro sem cTag (de um download): pelo hash. Renomeado na nuvem, mesmo conteúdo.
+        let baixado = SyncedFile {
+            ctag: None,
+            quick_xor: Some("h1".into()),
+            ..sync.clone()
+        };
+        assert!(!cloud_changed(
+            Some(&baixado),
+            &cloud(8, T1, "c9", Some("h1")),
+            Some(t(T0))
+        ));
+        // Alterado de verdade na nuvem.
+        assert!(cloud_changed(
+            Some(&baixado),
+            &cloud(8, T1, "c9", Some("h2")),
+            Some(t(T0))
+        ));
+        // Sem cTag e sem hash: pela data da linha.
         let sem_ctag = SyncedFile {
             ctag: None,
             ..sync.clone()
